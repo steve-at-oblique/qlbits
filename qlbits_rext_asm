@@ -26,7 +26,22 @@ work_len    equ engine_area+598
 
 init               lea     proc_tab(pc),a1
         movea.w bp_init,a2
-        jmp     (a2)
+        jsr     (a2)
+        movem.l d0-d3/a0-a1/a4,-(a7)
+        movea.l a6,a0
+        moveq   #0,d1
+        bsr     basic_channel
+        tst.l   d0
+        bne.s   init_done
+        lea     install_banner(pc),a1
+        moveq   #install_end-install_banner,d2
+        bsr     write_output
+init_done          movem.l (a7)+,d0-d3/a0-a1/a4
+        rts
+
+install_banner     dc.b    'QLbits 1.1.0 installed: CAT, LS',10
+        dc.b    'Copyright 2026 Steve Jennen, BSD 2-Clause',10
+install_end
 
 proc_tab           dc.w    2
 cat_slot           dc.w    cat_cmd-cat_slot
