@@ -1,0 +1,341 @@
+; Copyright (c) 2026 Steve Jennen
+; SPDX-License-Identifier: BSD-2-Clause
+; QLbits. Talent/Quanta 2.02, Motorola 68000. Assemble at origin zero.
+
+bp_init     equ $110
+ca_gtstr    equ $116
+bv_ntbas    equ $18
+bv_nlbas    equ $20
+bv_chbas    equ $30
+bv_chtop    equ $34
+bv_rip      equ $58
+bv_chlen    equ $28
+ql_err_bp   equ -15
+ql_err_ch   equ -6
+cmd_max     equ 255
+path_max    equ 64
+
+; Private heap block for argument text and the larger engine's scratch frame.
+arg_cur     equ 0
+arg_end     equ 4
+run_kind    equ 8
+cmd_len     equ 10
+cmd_text    equ 12
+engine_area equ cmd_text+cmd_max+3
+work_len    equ engine_area+598
+
+init               lea     proc_tab(pc),a1
+        movea.w bp_init,a2
+        jmp     (a2)
+
+proc_tab           dc.w    2
+cat_slot           dc.w    cat_cmd-cat_slot
+        dc.b    3,'CAT'
+ls_slot            dc.w    ls_cmd-ls_slot
+        dc.b    2,'LS',0
+        dc.w    0,0,0
+
+cat_cmd          moveq   #0,d7
+        bra.s   command
+ls_cmd           moveq   #1,d7
+command            move.l  a5,d0
+        sub.l   a3,d0
+        cmpi.l  #16*8,d0
+        bhi     bad_param
+        movem.l d1-d7/a0-a5,-(a7)
+        move.l  #work_len,d1
+        moveq   #-1,d2
+        moveq   #$18,d0
+        move.l  a3,-(a7)
+        trap    #1
+        movea.l (a7)+,a3
+        tst.l   d0
+        bne     command_done
+        movea.l a0,a4
+        move.l  a3,arg_cur(a4)
+        move.l  a5,arg_end(a4)
+        move.w  d7,run_kind(a4)
+        clr.w   cmd_len(a4)
+
+next_arg           movea.l arg_cur(a4),a3
+        cmpa.l  arg_end(a4),a3
+        beq     run_command
+        lea     8(a3),a5
+
+; A string expression is fetched by the BASIC vector. An unassigned
+; bare name is resolved from the name table and name list.
+        move.b  1(a6,a3.l),d0
+        andi.b  #$8f,d0            ; ignore the separator after this argument
+        cmpi.b  #1,d0
+        bne.s   bare_name
+        move.b  0(a6,a3.l),d0
+        andi.b  #15,d0
+        cmpi.b  #1,d0
+        beq.s   path_str
+        tst.l   4(a6,a3.l)
+        bmi.s   bare_name
+path_str           bsr     get_str
+        tst.l   d0
+        bne     release_work
+        bra.s   path_arg
+bare_name          moveq   #0,d0
+        move.w  2(a6,a3.l),d0
+        bmi     argument_error
+        lsl.l   #3,d0
+        add.l   bv_ntbas(a6),d0
+        movea.l d0,a1
+        moveq   #0,d0
+        move.w  2(a6,a1.l),d0
+        add.l   bv_nlbas(a6),d0
+        movea.l d0,a1
+        moveq   #0,d6
+        move.b  0(a6,a1.l),d6
+        addq.l  #1,a1
+
+path_arg           tst.w   d6
+        beq     argument_error
+        moveq   #0,d2              ; unquoted option or channel text
+        move.b  0(a6,a1.l),d0
+        cmpi.b  #'-',d0
+        beq.s   arg_room
+        cmpi.b  #'#',d0
+        beq.s   arg_room
+        cmpi.w  #path_max,d6
+        bhi     argument_error
+        moveq   #34,d2             ; quote a directory that may contain spaces
+arg_room           moveq   #0,d5
+        move.w  cmd_len(a4),d5
+        lea     cmd_text(a4),a2
+        adda.w  d5,a2
+        tst.w   d5
+        beq.s   arg_fit
+        addq.w  #1,d5
+arg_fit            add.l   d6,d5
+        cmpi.l  #cmd_max,d5
+        bhi     argument_error
+        tst.w   cmd_len(a4)
+        beq.s   arg_quote
+        move.b  #' ',(a2)+
+arg_quote          tst.b   d2
+        beq.s   arg_copy
+        move.b  d2,(a2)+
+arg_copy
+        move.w  d6,d1
+        subq.w  #1,d1
+path_copy          move.b  0(a6,a1.l),d0
+        cmpi.b  #34,d0
+        beq     argument_error
+        cmpi.b  #32,d0
+        bcs     argument_error
+        move.b  d0,(a2)+
+        addq.l  #1,a1
+        dbra    d1,path_copy
+        tst.b   d2
+        beq.s   arg_save
+        tst.w   run_kind(a4)
+        beq.s   quote_end
+        cmpi.w  #4,d6               ; normalize a bare device such as WIN1
+        bne.s   quote_end
+        cmpi.b  #'1',d0
+        bcs.s   quote_end
+        cmpi.b  #'8',d0
+        bhi.s   quote_end
+        move.b  #'_',(a2)+
+        addq.w  #1,d5
+quote_end          move.b  d2,(a2)
+        addq.w  #2,d5
+arg_save           cmpi.w  #cmd_max,d5
+        bhi     argument_error
+        move.w  d5,cmd_len(a4)
+        addq.l  #8,arg_cur(a4)
+        bra     next_arg
+
+; Leave A6 at the current interpreter base, including any relocation
+; performed by CA.GTSTR while collecting arguments.
+get_str            move.l  a4,-(a7)
+        movea.w ca_gtstr,a2
+        jsr     (a2)
+        movea.l (a7)+,a4
+        tst.l   d0
+        bne.s   str_done
+        moveq   #0,d6
+        move.w  0(a6,a1.l),d6
+        addq.l  #2,a1
+        move.l  a1,d0
+        add.l   d6,d0
+        addq.l  #1,d0
+        andi.l  #$fffffffe,d0
+        move.l  d0,bv_rip(a6)
+        moveq   #0,d0
+str_done           rts
+
+run_command        movem.l a4/a6,-(a7)
+        movea.l a6,a2
+        lea     cmd_len(a4),a1
+        lea     engine_area(a4),a0
+        tst.w   run_kind(a4)
+        bne.s   run_ls
+        bsr     cat_run
+        bra.s   engine_done
+run_ls             bsr     ls_run
+engine_done        movem.l (a7)+,a4/a6
+        bra.s   release_work
+
+argument_error     moveq   #ql_err_bp,d0
+release_work       move.l  d0,-(a7)
+        movea.l a4,a0
+        moveq   #$19,d0
+        trap    #1
+        move.l  (a7)+,d0
+command_done       movem.l (a7)+,d1-d7/a0-a5
+        tst.l   d0
+        rts
+bad_param          moveq   #ql_err_bp,d0
+        rts
+
+; A1 = argument string, A3 = path buffer, A5 = interpreter base,
+; A6 = command-specific option handler. Return status in D0 and the
+; selected output channel (or -1 for the default) in A4.
+parse_args         movea.w #-1,a4
+        moveq   #0,d0
+        move.w  (a1)+,d0
+        lea     0(a1,d0.l),a2
+arg_next           cmpa.l  a2,a1
+        beq     args_done
+        move.b  (a1)+,d0
+        bsr     arg_space
+        beq.s   arg_next
+        cmpi.b  #'#',d0
+        beq     arg_channel
+        cmpi.b  #'-',d0
+        bne     arg_path
+        cmpa.l  a2,a1
+        beq     bad_param
+        bsr   is_space
+        beq     bad_param
+arg_option         jmp     (a6)
+
+arg_more           cmpa.l  a2,a1
+        beq     args_done
+        bsr     is_space
+        bne.s   arg_option
+        bra.s   arg_next
+
+arg_channel        moveq   #0,d1              ; parsed channel number
+        moveq   #0,d2              ; digit count flag
+chan_digit         cmpa.l  a2,a1
+        beq.s   chan_done
+        move.b  (a1),d0
+        subi.b  #'0',d0
+        bcs.s   chan_sep
+        cmpi.b  #9,d0
+        bhi.s   chan_sep
+        addq.l  #1,a1
+        moveq   #1,d2
+        cmpi.w  #255,d1            ; prevent 16-bit overflow
+        bhi     bad_param
+        mulu.w  #10,d1
+        ext.w   d0
+        add.w   d0,d1
+        bra.s   chan_digit
+
+chan_sep           cmpi.b  #',',(a1)
+        bne.s   chan_check_sp
+        addq.l  #1,a1              ; consume optional comma (#3,snl1_)
+        bra.s   chan_done
+chan_check_sp      bsr     is_space
+        bne     bad_param          ; reject junk like #3foo
+
+chan_done          tst.w   d2
+        beq     bad_param          ; reject bare '#' with no digits
+        movea.l a5,a0
+        bsr     basic_channel
+        tst.l   d0
+        bne.s   chan_fail
+        bra     arg_next
+chan_fail          rts
+
+arg_path           tst.w   (a3)
+        bne     bad_param          ; only one path operand
+        lea     2(a3),a0
+        moveq   #0,d1              ; number of path bytes
+        moveq   #0,d2              ; closing quote for a quoted path
+        cmpi.b  #34,d0
+        bne.s   operand_copy
+        move.b  d0,d2
+        bra.s   path_next
+operand_copy       cmpi.w  #path_max,d1
+        beq   bad_param
+        move.b  d0,(a0)+
+        addq.w  #1,d1
+path_next          cmpa.l  a2,a1
+        beq.s   path_end
+        move.b  (a1)+,d0
+        tst.b   d2
+        beq.s   path_word
+        cmp.b   d2,d0
+        bne.s   operand_copy
+        moveq   #0,d2
+        cmpa.l  a2,a1
+        beq.s   path_end
+        bsr   is_space
+        bne   bad_param
+        bra.s   path_end
+path_word          bsr   arg_space
+        bne.s   operand_copy
+path_end           tst.b   d2
+        bne   bad_param
+        tst.w   d1
+        beq   bad_param
+        move.w  d1,(a3)
+        bra     arg_next
+args_done          moveq   #0,d0
+        rts
+is_space           move.b  (a1),d0
+arg_space          cmpi.b  #' ',d0
+        beq.s   space_ok
+        cmpi.b  #9,d0
+space_ok           rts
+
+; Resolve the default output channel, emit the leading newline, and
+; return the system variables base in A5 for path resolution.
+prepare_io         move.l  a4,d0
+        tst.w   d0
+        bpl.s   output_ready
+        moveq   #1,d1
+        movea.l a5,a0
+        bsr.s   basic_channel
+        tst.l   d0
+        bne.s   io_done
+output_ready       moveq   #0,d0
+        trap    #1
+        movea.l a0,a5
+
+; Write to the selected channel in A4. For a buffer, A1 points to its
+; bytes and D2.W holds the length. D0 and Z report the QDOS status.
+write_newline      moveq   #10,d1
+        moveq   #5,d0
+        bra.s   write_channel
+write_output       moveq   #7,d0
+write_channel      movea.l a4,a0
+        moveq   #-1,d3
+        trap    #3
+        tst.l   d0
+io_done            rts
+
+; A0 is the calling interpreter's base, D1.W the BASIC channel number.
+; Return the QDOS channel in A4. Leave the parser's A1/A2 intact.
+basic_channel      mulu.w  #bv_chlen,d1
+        move.l  bv_chbas(a0),d0
+        add.l   d1,d0
+        cmp.l   bv_chtop(a0),d0
+        bcc.s   invalid_channel
+        adda.l  d0,a0
+        move.l  (a0),d0
+        tst.w   d0
+        bmi.s   invalid_channel
+        movea.l d0,a4
+        moveq   #0,d0
+        rts
+invalid_channel    moveq   #ql_err_ch,d0
+        rts

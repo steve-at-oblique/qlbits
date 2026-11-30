@@ -1,0 +1,669 @@
+; Copyright (c) 2026 Steve Jennen
+; SPDX-License-Identifier: BSD-2-Clause
+; Talent/Quanta 2.02, Motorola 68000
+; Resident command engine adapted from the standalone QDOS job.
+
+ls_ql_mt_alchp  equ $18
+ls_ql_mt_rechp  equ $19
+ls_ql_io_open   equ 1
+ls_ql_io_close  equ 2
+ls_ql_err_ef    equ -10
+ls_ql_err_fe    equ -16
+ls_io_fmul      equ 3
+ls_sv_datad     equ $b0
+
+ls_hdr_len     equ 64
+ls_hdr_type    equ 5
+ls_hdr_nlen    equ 14
+ls_hdr_name    equ 16
+ls_hdr_date    equ 52
+ls_max_name    equ 36
+ls_line_len    equ 82                  ; up to 80 output characters plus newline
+ls_search_len  equ 66                  ; length word plus up to 64 path bytes
+
+; Heap workspace relative to the line buffer in A3.
+ls_local_len   equ 64
+ls_block_head  equ 0-ls_hdr_len-ls_local_len
+ls_block_next  equ ls_block_head+4
+ls_block_end   equ ls_block_head+8
+ls_entry_head  equ ls_block_head+12
+ls_entry_tail  equ ls_block_head+16
+ls_sort_field  equ ls_block_head+20
+ls_sort_flip   equ ls_block_head+21
+ls_display_mode equ ls_block_head+22
+ls_column_width equ ls_block_head+23
+ls_prefix_len  equ ls_block_head+24       ; length of filename prefix filter (0 = none)
+ls_prefix_buf  equ ls_block_head+26       ; up to 36 prefix characters
+ls_dir_len     equ ls_block_head+62       ; parent prefix length, excluding device
+ls_search_buf  equ ls_block_head-ls_search_len
+ls_search_ptr  equ ls_search_buf-4
+
+; Packed entries are word-aligned. Each block starts with a link to
+; the previous block. Entries link independently in sorted order.
+ls_block_size  equ 256
+ls_ent_next    equ 0
+ls_ent_size    equ 4
+ls_ent_date    equ 8
+ls_ent_type    equ 12
+ls_ent_nlen    equ 13
+ls_ent_name    equ 14
+
+; The sort field doubles as its offset in a packed entry.
+ls_sort_name   equ 0
+ls_sort_size   equ ls_ent_size
+ls_sort_date   equ ls_ent_date
+
+ls_display_bare equ 1
+ls_display_columns equ 2
+ls_display_wide equ 3
+
+; A0 = engine workspace, A1 = argument string, A2 = interpreter base.
+ls_run
+        lea     ls_local_len+ls_search_len+4+ls_hdr_len(a0),a3
+        movea.l a2,a5
+        lea     ls_arg_option(pc),a6
+        clr.w   ls_sort_field(a3)     ; name ascending
+        clr.w   ls_display_mode(a3)
+        clr.w   ls_prefix_len(a3)
+        clr.w   ls_dir_len(a3)
+        clr.w   (a3)               ; no explicit path yet
+        bsr     parse_args
+        tst.l   d0
+        bne     ls_return
+        bsr     prepare_io
+        tst.l   d0
+        bne     ls_return
+        lea     -ls_hdr_len(a3),a6
+        bsr     ls_select_path
+        tst.l   d0
+        bne     ls_return
+        moveq   #4,d3
+        bsr     ls_open_channel
+        tst.l   d0
+        bne     ls_return
+        movea.l a0,a5
+
+        clr.l   ls_block_head(a3)
+        clr.l   ls_block_next(a3)
+        clr.l   ls_block_end(a3)
+        clr.l   ls_entry_head(a3)
+        clr.l   ls_entry_tail(a3)
+
+ls_next_entry         movea.l a5,a0
+        movea.l a6,a1
+        moveq   #0,d1
+        moveq   #ls_hdr_len,d2
+        moveq   #-1,d3
+        moveq   #ls_io_fmul,d0
+        trap    #3
+        tst.l   d0
+        beq.s   ls_check_record
+        cmpi.l  #ls_ql_err_ef,d0
+        bne.s   ls_close_directory
+        tst.w   d1
+        beq.s   ls_end_directory
+        ; Some drivers can return EOF together with the final record.
+ls_check_record       cmpi.w  #ls_hdr_len,d1
+        bne.s   ls_bad_record
+        tst.l   (a6)
+        beq.s   ls_next_entry          ; deleted slot
+        move.w  ls_hdr_nlen(a6),d6
+        beq.s   ls_next_entry          ; unused slot
+        cmpi.w  #ls_max_name,d6
+        bhi.s   ls_bad_record
+        cmpi.l  #ls_hdr_len,(a6)
+        bcs.s   ls_bad_record
+
+        bsr     ls_match_prefix       ; skip entries not matching prefix_buf
+        bne.s   ls_next_entry
+
+        bsr     ls_collect
+        tst.l   d0
+        beq.s   ls_next_entry
+        bra.s   ls_close_directory
+
+ls_bad_record         moveq   #ls_ql_err_fe,d0
+        bra.s   ls_close_directory
+ls_end_directory      moveq   #0,d0
+ls_close_directory    move.l  d0,-(a7)
+        movea.l a5,a0
+        moveq   #ls_ql_io_close,d0
+        trap    #2
+        move.l  (a7)+,d1
+        beq.s   ls_directory_closed
+        move.l  d1,d0
+ls_directory_closed   tst.l   d0
+        bne.s   ls_free_all
+        bsr     ls_print_header
+        tst.l   d0
+        bne.s   ls_free_all
+        movea.l ls_entry_head(a3),a6
+        cmpi.b  #ls_display_columns,ls_display_mode(a3)
+        bcc     ls_print_columns
+
+ls_print_entries      move.l  a6,d0
+        beq.s   ls_free_all
+        bsr     ls_format_line
+        movea.l a3,a1
+        bsr     write_output
+        bne.s   ls_free_all
+        movea.l ls_ent_next(a6),a6
+        bra.s   ls_print_entries
+
+ls_free_all           move.l  d0,-(a7)
+ls_free_one           move.l  ls_block_head(a3),d0
+        beq.s   ls_blocks_freed
+        movea.l d0,a0
+        move.l  (a0),ls_block_head(a3)
+        moveq   #ls_ql_mt_rechp,d0
+        move.l  a3,-(a7)
+        trap    #1
+        movea.l (a7)+,a3
+        bra.s   ls_free_one
+ls_blocks_freed       move.l  (a7)+,d0
+ls_return           rts
+
+; Use equal-width columns in sorted order across rows.
+ls_print_columns      move.l  a6,d0
+        beq.s   ls_free_all
+        moveq   #0,d4
+ls_column_measure     movea.l a3,a1
+        bsr     ls_format_name
+        move.l  a1,d2
+        sub.l   a3,d2
+        cmp.w   d4,d2
+        bls.s   ls_column_measured
+        move.w  d2,d4
+ls_column_measured    movea.l ls_ent_next(a6),a6
+        move.l  a6,d0
+        bne.s   ls_column_measure
+        addq.w  #2,d4
+        move.b  d4,ls_column_width(a3)
+        moveq   #66,d5             ; last column needs no trailing gap
+        cmpi.b  #ls_display_wide,ls_display_mode(a3)
+        bne.s   ls_column_fit
+        moveq   #82,d5
+ls_column_fit         divu    d4,d5
+        moveq   #0,d2
+        move.b  ls_display_mode(a3),d2
+        cmp.w   d2,d5
+        bls.s   ls_column_start
+        move.w  d2,d5
+ls_column_start
+        movea.l ls_entry_head(a3),a6
+
+ls_column_row         movea.l a3,a1
+        move.w  d5,d4
+ls_column_item        movea.l a1,a2
+        bsr     ls_format_name
+        movea.l ls_ent_next(a6),a6
+        move.l  a6,d0
+        beq.s   ls_column_end
+        subq.w  #1,d4
+        beq.s   ls_column_end
+        moveq   #0,d2
+        move.b  ls_column_width(a3),d2
+        adda.w  d2,a2
+ls_column_pad         move.b  #' ',(a1)+
+        cmpa.l  a2,a1
+        bcs.s   ls_column_pad
+        bra.s   ls_column_item
+ls_column_end         bsr     ls_end_line
+        movea.l a3,a1
+        bsr     write_output
+        bne     ls_free_all
+        move.l  a6,d0
+        bne.s   ls_column_row
+        bra     ls_free_all
+
+ls_open_channel       moveq   #-1,d1
+        moveq   #ls_ql_io_open,d0
+        trap    #2
+        rts
+
+ls_print_header       movea.l ls_search_ptr(a3),a1
+        move.w  (a1)+,d2
+        bsr     write_output
+        bne.s   ls_header_done
+        lea     ls_header_end(pc),a1
+        moveq   #2,d2
+        bra     write_output
+ls_header_done        rts
+ls_header_end         dc.b    ':',10
+
+; An explicit qualified path ending in '_' names a directory. Otherwise
+; open its parent and match the final component locally. A bare prefix
+; uses DATA_USE, or the stock fallback when no default is configured.
+ls_select_path        move.l  ls_sv_datad(a5),d0
+        lea     ls_stock_default(pc),a0
+        beq.s   ls_got_default
+        movea.l d0,a1
+        tst.w   (a1)
+        beq.s   ls_got_default
+        movea.l a1,a0
+ls_got_default        move.l  a0,ls_search_ptr(a3)
+        move.w  (a3),d1
+        beq     ls_path_ready
+        ; Save the full operand before splitting it into parent and filter.
+        lea     ls_search_buf(a3),a1
+        move.l  a1,ls_search_ptr(a3)
+        move.w  d1,(a1)+
+        lea     2(a3),a2
+        move.w  d1,d2
+        subq.w  #1,d2
+ls_search_copy        move.b  (a2)+,(a1)+
+        dbra    d2,ls_search_copy
+        cmpi.w  #5,d1
+        bcs.s   ls_bare_prefix
+        cmpi.b  #'_',6(a3)          ; separator after the four-byte device
+        bne.s   ls_bare_prefix
+        move.b  5(a3),d0
+        subi.b  #'1',d0
+        cmpi.b  #7,d0
+        bhi.s   ls_bare_prefix
+
+        lea     2(a3,d1.w),a1
+        move.w  d1,d2
+ls_split_scan         subq.w  #1,d2
+        cmpi.b  #'_',-(a1)
+        bne.s   ls_split_scan         ; stops at least at the device separator
+        addq.w  #1,d2
+        sub.w   d2,d1              ; length of the filename prefix
+        lea     1(a1),a1
+        move.w  d2,(a3)
+        movea.l a3,a0
+        bra.s   ls_keep_prefix
+
+ls_bare_prefix        lea     2(a3),a1
+ls_keep_prefix        tst.w   d1
+        beq.s   ls_path_ready
+        cmpi.w  #ls_max_name,d1
+        bhi.s   ls_path_bad
+        move.w  d1,ls_prefix_len(a3)
+        lea     ls_prefix_buf(a3),a2
+        subq.w  #1,d1
+ls_prefix_copy        move.b  (a1)+,(a2)+
+        dbra    d1,ls_prefix_copy
+
+        ; Retain the parent path until collection ends, including DATA_USE.
+        move.w  (a0),d1
+        cmpi.w  #ls_search_len-2,d1
+        bhi.s   ls_path_bad
+        move.w  d1,d2
+        subq.w  #5,d2
+        bls.s   ls_path_ready
+        move.w  d2,ls_dir_len(a3)
+        cmpa.l  a3,a0
+        beq.s   ls_path_ready
+        movea.l a3,a1
+        move.w  (a0)+,(a1)+
+        subq.w  #1,d1
+ls_parent_copy        move.b  (a0)+,(a1)+
+        dbra    d1,ls_parent_copy
+        movea.l a3,a0
+ls_path_ready         moveq   #0,d0
+        rts
+ls_path_bad           moveq   #ql_err_bp,d0
+        rts
+
+; Some drivers return full names for subdirectory records. Strip the
+; requested directory prefix for matching only, and preserve printed names.
+ls_match_prefix       move.w  ls_prefix_len(a3),d2
+        beq.s   ls_mp_match
+        move.w  ls_hdr_nlen(a6),d3
+        lea     ls_hdr_name(a6),a2
+        move.w  ls_dir_len(a3),d2
+        beq.s   ls_mp_leaf
+        cmp.w   d3,d2
+        bcc.s   ls_mp_leaf
+        lea     7(a3),a0
+        bsr.s   ls_match_bytes
+        beq.s   ls_mp_strip
+        lea     ls_hdr_name(a6),a2
+        bra.s   ls_mp_leaf
+ls_mp_strip           sub.w   ls_dir_len(a3),d3
+ls_mp_leaf            move.w  ls_prefix_len(a3),d2
+        cmp.w   d3,d2
+        bhi.s   ls_mp_nomatch
+        lea     ls_prefix_buf(a3),a0
+        bra.s   ls_match_bytes
+ls_mp_match           moveq   #0,d0
+        rts
+ls_mp_nomatch         moveq   #1,d0
+        rts
+
+; Compare D2 bytes at A0 and A2, advancing both pointers.
+ls_match_bytes        subq.w  #1,d2
+ls_mp_loop            move.b  (a0)+,d0
+        bsr     ls_fold_letter
+        move.b  d0,d1
+        move.b  (a2)+,d0
+        bsr     ls_fold_letter
+        cmp.b   d0,d1
+        bne.s   ls_mp_return
+        dbra    d2,ls_mp_loop
+ls_mp_return          rts
+
+; Parse a listing option and resume the shared argument parser.
+ls_arg_option         move.b  (a1)+,d0
+        cmpi.b  #'1',d0
+        beq.s   ls_arg_one
+        cmpi.b  #'C',d0
+        beq.s   ls_arg_columns
+        cmpi.b  #'r',d0
+        beq.s   ls_arg_flip
+        moveq   #ls_sort_name,d1
+        cmpi.b  #'n',d0
+        beq.s   ls_arg_field
+        moveq   #ls_sort_size,d1
+        cmpi.b  #'s',d0
+        beq.s   ls_arg_field
+        moveq   #ls_sort_date,d1
+        cmpi.b  #'t',d0
+        bne   bad_param
+ls_arg_field          move.b  d1,ls_sort_field(a3)
+        bra     arg_more
+ls_arg_one            move.b  #ls_display_bare,ls_display_mode(a3)
+        bra     arg_more
+ls_arg_columns        move.b  #ls_display_columns,ls_display_mode(a3)
+        cmpa.l  a2,a1
+        beq.s   ls_args_columns_done
+        cmpi.b  #'3',(a1)
+        bne.s   ls_args_columns_done
+        addq.l  #1,a1
+        move.b  #ls_display_wide,ls_display_mode(a3)
+ls_args_columns_done
+        bra     arg_more
+ls_arg_flip           move.b  #1,ls_sort_flip(a3)
+        bra     arg_more
+
+; Copy the live record into the arena and insert it after any equal keys.
+; A6 = directory record, D6.W = name length. Returns QDOS status in D0.
+ls_collect            moveq   #ls_ent_name+1,d7
+        add.w   d6,d7
+        andi.w  #$fffe,d7
+        move.l  ls_block_next(a3),d0
+        add.l   d7,d0
+        cmp.l   ls_block_end(a3),d0
+        bls.s   ls_have_space
+
+        move.l  #ls_block_size,d1
+        moveq   #-1,d2             ; heap block owned by this job
+        moveq   #ls_ql_mt_alchp,d0
+        move.l  a3,-(a7)
+        trap    #1
+        movea.l (a7)+,a3
+        tst.l   d0
+        bne     ls_saved
+        move.l  ls_block_head(a3),(a0)
+        move.l  a0,ls_block_head(a3)
+        lea     ls_block_size(a0),a1
+        move.l  a1,ls_block_end(a3)
+        addq.l  #4,a0
+        move.l  a0,ls_block_next(a3)
+        move.l  a0,d0
+        add.l   d7,d0
+ls_have_space         movea.l ls_block_next(a3),a0
+        move.l  d0,ls_block_next(a3)
+        move.l  (a6),d0
+        subi.l  #ls_hdr_len,d0
+        cmpi.b  #-1,ls_hdr_type(a6)
+        bne.s   ls_save_size
+        moveq   #0,d0              ; directories display and sort as zero bytes
+ls_save_size
+        move.l  d0,ls_ent_size(a0)
+        move.l  ls_hdr_date(a6),ls_ent_date(a0)
+        move.b  ls_hdr_type(a6),ls_ent_type(a0)
+        move.b  d6,ls_ent_nlen(a0)
+        lea     ls_ent_name(a0),a1
+        lea     ls_hdr_name(a6),a2
+        move.w  d6,d0
+        subq.w  #1,d0
+ls_save_name          move.b  (a2)+,(a1)+
+        dbra    d0,ls_save_name
+
+        lea     ls_entry_head(a3),a1
+        move.l  ls_entry_tail(a3),d0
+        beq.s   ls_append_entry
+        movea.l d0,a2
+        bsr.s   ls_cmp_entries
+        bcs.s   ls_find_position
+        movea.l a2,a1              ; append after the tail, including equal keys
+ls_append_entry       move.l  a0,ls_entry_tail(a3)
+        bra.s   ls_insert_entry
+
+; The tail sorts after this entry, so the scan always finds a successor.
+ls_find_position      move.l  (a1),d0
+        movea.l d0,a2
+        bsr.s   ls_cmp_entries
+        bcs.s   ls_insert_entry
+        movea.l a2,a1              ; next link is at offset zero
+        bra.s   ls_find_position
+ls_insert_entry       move.l  (a1),(a0)
+        move.l  a0,(a1)
+        moveq   #0,d0
+ls_saved              rts
+
+; Compare the selected field at A0 and A2. Carry means A0 sorts first.
+; Size and date are unsigned longwords. Equal keys keep directory order.
+ls_cmp_entries        moveq   #0,d0
+        move.b  ls_sort_field(a3),d0
+        move.b  ls_sort_flip(a3),d1
+        cmpi.w  #ls_sort_date,d0
+        bne.s   ls_cmp_dir
+        eori.b  #1,d1              ; date defaults to newest first
+ls_cmp_dir            tst.b   d1
+        beq.s   ls_cmp_key
+        exg     a0,a2
+        bsr.s   ls_cmp_key
+        exg     a0,a2              ; restore arguments without changing carry
+        rts
+ls_cmp_key            tst.w   d0
+        beq.s   ls_cmp_names
+        move.l  0(a0,d0.w),d1
+        cmp.l   0(a2,d0.w),d1
+        rts
+
+; Compare the names at A0 and A2. Carry means A0 sorts first.
+ls_cmp_names          movem.l a0-a2,-(a7)
+        moveq   #0,d2
+        move.b  ls_ent_nlen(a0),d2
+        moveq   #0,d3
+        move.b  ls_ent_nlen(a2),d3
+        lea     ls_ent_name(a0),a0
+        lea     ls_ent_name(a2),a2
+ls_cmp_byte           tst.w   d2
+        beq.s   ls_cmp_len
+        tst.w   d3
+        beq.s   ls_cmp_len
+        move.b  (a0)+,d0
+        bsr.s   ls_fold_letter
+        move.b  d0,d1
+        move.b  (a2)+,d0
+        bsr.s   ls_fold_letter
+        cmp.b   d0,d1
+        bne.s   ls_cmp_done
+        subq.w  #1,d2
+        subq.w  #1,d3
+        bra.s   ls_cmp_byte
+ls_cmp_len            cmp.w   d3,d2
+ls_cmp_done           movem.l (a7)+,a0-a2
+        rts
+
+ls_fold_letter        cmpi.b  #'A',d0
+        bcs.s   ls_fold_done
+        cmpi.b  #'Z',d0
+        bhi.s   ls_fold_ql
+        addi.b  #32,d0
+        rts
+ls_fold_ql            cmpi.b  #$a0,d0          ; QL accented uppercase letters
+        bcs.s   ls_fold_done
+        cmpi.b  #$aa,d0
+        bhi.s   ls_fold_done
+        subi.b  #32,d0
+ls_fold_done          rts
+
+; A6 = packed entry, A3 = line buffer.
+; Returns the number of bytes to send in D2.W.
+ls_format_line        movea.l a3,a1
+        tst.b   ls_display_mode(a3)
+        bne.s   ls_name_only
+        lea     ls_powers(pc),a2
+        move.l  ls_ent_size(a6),d0
+        moveq   #0,d7
+        cmpi.l  #999999,d0
+        bls.s   ls_size_setup
+        lsr.l   #8,d0
+        lsr.l   #2,d0
+        moveq   #'K',d7
+ls_size_setup         moveq   #0,d5
+        moveq   #5,d4
+ls_size_digit         bsr     ls_decimal_digit
+        or.b    d1,d5
+        bne.s   ls_size_print
+        cmpi.w  #5,d4               ; six columns, including any K suffix
+        beq.s   ls_size_next
+        tst.b   d7
+        beq.s   ls_size_pad
+        cmpi.w  #4,d4
+        beq.s   ls_size_next
+ls_size_pad           move.b  #-16,d1  ; space after adding ASCII '0'
+ls_size_print         addi.b  #48,d1
+        move.b  d1,(a1)+
+ls_size_next          dbra    d4,ls_size_digit
+        addi.b  #48,d0
+        move.b  d0,(a1)+
+        tst.b   d7
+        beq.s   ls_size_done
+        move.b  d7,(a1)+
+ls_size_done          move.b  #' ',(a1)+
+
+        move.l  ls_ent_date(a6),d0
+        bsr     ls_format_date
+        move.b  #' ',(a1)+
+ls_name_only          bsr.s   ls_format_name
+ls_end_line           move.b  #10,(a1)+
+        move.l  a1,d2
+        sub.l   a3,d2
+        rts
+
+; Append a name and its type marker at A1. Preserve A2 for column padding.
+ls_format_name        lea     ls_ent_name(a6),a0
+        moveq   #0,d6
+        move.b  ls_ent_nlen(a6),d6
+        subq.w  #1,d6
+ls_copy_name          move.b  (a0)+,(a1)+
+        dbra    d6,ls_copy_name
+        cmpi.b  #ls_display_bare,ls_display_mode(a3)
+        beq.s   ls_name_done
+        cmpi.b  #-1,ls_ent_type(a6)
+        bne.s   ls_check_exec
+        move.b  #' ',(a1)+
+        move.b  #'-',(a1)+
+        move.b  #'>',(a1)+
+        bra.s   ls_name_done
+ls_check_exec         cmpi.b  #1,ls_ent_type(a6)
+        bne.s   ls_name_done
+        move.b  #'*',(a1)+
+ls_name_done          rts
+
+; D0.L = unsigned seconds from 1961-01-01. The 32-bit range
+; ends in 2097, so all years divisible by four here are leap years.
+ls_format_date        tst.l   d0
+        bne.s   ls_dated_entry
+        lea     ls_no_date(pc),a2
+        moveq   #15,d1
+ls_blank_date         move.b  (a2)+,(a1)+
+        dbra    d1,ls_blank_date
+        rts
+ls_dated_entry        move.w  #1961,d4
+ls_find_year          move.l  #31536000,d2
+        move.w  d4,d5
+        andi.w  #3,d5
+        bne.s   ls_year_length
+        addi.l  #86400,d2
+ls_year_length        cmp.l   d2,d0
+        bcs.s   ls_found_year
+        sub.l   d2,d0
+        addq.w  #1,d4
+        bra.s   ls_find_year
+ls_found_year         move.l  d0,d3
+        moveq   #0,d0
+        move.w  d4,d0
+        lea     ls_year_powers(pc),a2
+        bsr     ls_emit_digit
+        bsr     ls_emit_digit
+        bsr     ls_emit_digit
+        addi.b  #48,d0
+        move.b  d0,(a1)+
+        move.b  #'-',(a1)+
+
+        move.l  d3,d0
+        lea     ls_month_seconds(pc),a2
+        moveq   #1,d4
+ls_find_month         move.l  (a2)+,d2
+        cmpi.w  #2,d4
+        bne.s   ls_month_length
+        tst.w   d5
+        bne.s   ls_month_length
+        addi.l  #86400,d2
+ls_month_length       cmp.l   d2,d0
+        bcs.s   ls_found_month
+        sub.l   d2,d0
+        addq.w  #1,d4
+        bra.s   ls_find_month
+ls_found_month        move.l  d0,d3
+        move.w  d4,d0
+        bsr     ls_two_digits
+        move.b  #'-',(a1)+
+        move.l  d3,d0
+        lea     ls_time_units(pc),a2
+        bsr     ls_decimal_digit       ; at most 30 days, counted from zero
+        addq.w  #1,d1
+        move.l  d0,d3
+        move.w  d1,d0
+        bsr     ls_two_digits
+        move.b  #' ',(a1)+
+
+        move.l  d3,d0
+        bsr     ls_decimal_digit
+        move.l  d0,d3
+        move.w  d1,d0
+        bsr     ls_two_digits
+        move.b  #':',(a1)+
+        move.l  d3,d0
+        divu    #60,d0              ; seconds remaining in the hour
+
+; Emit the unsigned word in D0 as two digits.
+ls_two_digits         andi.l  #$ffff,d0
+        divu    #10,d0
+        addi.b  #48,d0
+        move.b  d0,(a1)+
+        swap    d0
+        addi.b  #48,d0
+        move.b  d0,(a1)+
+        rts
+
+ls_emit_digit         bsr.s   ls_decimal_digit
+        addi.b  #48,d1
+        move.b  d1,(a1)+
+        rts
+
+; Consume a unit from (A2)+, returning quotient in D1 and remainder in D0.
+ls_decimal_digit      moveq   #0,d1
+        move.l  (a2)+,d2
+ls_divide_unit        cmp.l   d2,d0
+        bcs.s   ls_unit_done
+        sub.l   d2,d0
+        addq.w  #1,d1
+        bra.s   ls_divide_unit
+ls_unit_done          rts
+
+ls_powers             dc.l    1000000,100000,10000,1000,100,10
+ls_year_powers        dc.l    1000,100,10
+ls_time_units         dc.l    86400,3600
+ls_month_seconds      dc.l    2678400,2419200,2678400,2592000,2678400,2592000
+        dc.l    2678400,2678400,2592000,2678400,2592000,2678400
+ls_no_date            dc.b    '       -        '
+ls_stock_default      dc.w    5
+        dc.b    'MDV1_',0

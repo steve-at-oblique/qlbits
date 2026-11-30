@@ -1,0 +1,414 @@
+; Copyright (c) 2026 Steve Jennen
+; SPDX-License-Identifier: BSD-2-Clause
+; Talent/Quanta 2.02, Motorola 68000
+; Resident command engine adapted from the standalone QDOS job.
+
+cat_ql_io_open   equ 1
+cat_ql_io_close  equ 2
+cat_ql_err_ef    equ -10
+cat_io_fbyt      equ 1
+cat_io_fmul      equ 3
+cat_iow_chrq     equ $0b
+cat_sv_datad     equ $b0
+
+cat_buf_len     equ 256
+cat_path_len    equ 66                  ; 2-byte length + up to 64 path chars
+cat_local_len   equ 20
+
+; Heap workspace relative to A3 (path buffer base).
+cat_in_buf      equ 0-cat_buf_len
+cat_out_buf     equ cat_in_buf-cat_buf_len
+cat_saw_cr      equ cat_out_buf-cat_local_len
+cat_opt_num     equ cat_saw_cr+2
+cat_at_bol      equ cat_saw_cr+3
+cat_line_num    equ cat_saw_cr+4
+cat_opt_page    equ cat_saw_cr+8            ; 0=off, 1=auto window height, 2=explicit -pN
+cat_page_lim    equ cat_saw_cr+10           ; lines per page before -- More --
+cat_page_cnt    equ cat_saw_cr+12           ; lines printed on current page
+cat_page_cols   equ cat_saw_cr+14           ; columns per row (from IOW.CHRQ)
+cat_col_cnt     equ cat_saw_cr+16           ; current horizontal column on row
+
+; A0 = engine workspace, A1 = argument string, A2 = interpreter base.
+cat_run
+        lea     cat_local_len+2*cat_buf_len(a0),a3
+        movea.l a2,a5
+        lea     cat_arg_option(pc),a6
+        clr.l   cat_saw_cr(a3)         ; clears saw_cr, opt_num, at_bol
+        clr.l   cat_opt_page(a3)       ; clears opt_page, pad, page_lim.W
+        clr.w   cat_page_cnt(a3)
+        clr.w   cat_col_cnt(a3)
+        move.b  #1,cat_at_bol(a3)      ; start at beginning of line 1
+        moveq   #1,d0
+        move.l  d0,cat_line_num(a3)    ; line_num =1
+        clr.w   (a3)
+        bsr     parse_args
+        tst.l   d0
+        bne     cat_return
+        tst.w   (a3)
+        beq     cat_bad_param
+        bsr     prepare_io
+        tst.l   d0
+        bne     cat_return
+        bsr     cat_init_page
+
+        ; Open input file (shared read, D3 = 1). If no device prefix was
+        ; supplied and DATA_USE is set, prepend DATA_USE first.
+        bsr     cat_resolve_path
+        movea.l a3,a0
+        moveq   #-1,d1
+        moveq   #1,d3
+        moveq   #cat_ql_io_open,d0
+        trap    #2
+        tst.l   d0
+        bne     cat_return
+        movea.l a0,a5              ; A5 = input file channel ID
+
+cat_read_chunk         movea.l a5,a0
+        lea     cat_in_buf(a3),a1
+        moveq   #0,d1
+        move.w  #cat_buf_len,d2
+        moveq   #-1,d3
+        moveq   #cat_io_fmul,d0
+        trap    #3
+        move.l  d0,d6              ; save trap status (may be 0 or ql_err_ef)
+        beq.s   cat_filter_chunk
+        cmpi.l  #cat_ql_err_ef,d0
+        bne   cat_close_file
+        tst.w   d1
+        beq   cat_eof_done
+
+cat_filter_chunk       tst.w   d1
+        beq     cat_check_eof
+        lea     cat_in_buf(a3),a0
+        lea     cat_out_buf(a3),a1
+        move.w  d1,d4
+        subq.w  #1,d4
+        move.b  cat_saw_cr(a3),d5
+
+cat_filter_byte        move.b  (a0)+,d0
+        cmpi.b  #13,d0             ; CR ($0D) -> emit LF ($0A), remember CR
+        bne.s   cat_not_cr
+        bsr     cat_before_byte
+        bne     cat_eof_done
+        bsr     cat_maybe_num          ; number blank lines too
+        bne     cat_close_file
+        move.b  #10,(a1)+
+        move.b  #1,cat_at_bol(a3)      ; next char starts a new line
+        clr.w   cat_col_cnt(a3)
+        moveq   #1,d5
+        bsr     cat_on_newline
+        bra     cat_next_byte
+
+cat_not_cr             cmpi.b  #10,d0             ; LF ($0A) -> skip if preceded by CR
+        bne.s   cat_clear_cr
+        tst.b   d5
+        beq.s   cat_emit_lf
+        moveq   #0,d5
+        bra     cat_next_byte
+cat_emit_lf            bsr     cat_before_byte
+        bne     cat_eof_done
+        bsr     cat_maybe_num
+        bne     cat_close_file
+        move.b  #10,(a1)+
+        move.b  #1,cat_at_bol(a3)
+        clr.w   cat_col_cnt(a3)
+        bsr     cat_on_newline
+        bra.s   cat_next_byte
+
+cat_clear_cr           moveq   #0,d5
+        cmpi.b  #9,d0              ; allow TAB ($09)
+        beq.s   cat_emit_tab           ; handle tab column advance
+        cmpi.b  #32,d0             ; strip control codes < $20
+        bcs.s   cat_next_byte
+        cmpi.b  #127,d0            ; strip DEL ($7F), allow $20-$7E and $80-$FF
+        beq.s   cat_next_byte
+cat_emit_char          bsr     cat_before_byte
+        bne     cat_eof_done
+        bsr     cat_maybe_num
+        bne     cat_close_file
+        bsr     cat_wrap_row
+        bne     cat_eof_done
+        move.b  d0,(a1)+
+        addq.w  #1,cat_col_cnt(a3)
+        bra.s   cat_next_byte
+
+cat_emit_tab           bsr     cat_before_byte
+        bne     cat_eof_done
+        bsr     cat_maybe_num
+        bne     cat_close_file
+        bsr     cat_wrap_row
+        bne     cat_eof_done
+        move.b  d0,(a1)+
+        move.w  cat_col_cnt(a3),d0
+        addi.w  #8,d0
+        andi.w  #$fff8,d0
+        move.w  d0,cat_col_cnt(a3)
+
+cat_next_byte          dbra    d4,cat_filter_byte
+        move.b  d5,cat_saw_cr(a3)
+
+        bsr     cat_flush_out
+        bne   cat_close_file
+
+cat_check_eof          cmpi.l  #cat_ql_err_ef,d6
+        bne     cat_read_chunk
+        bra     cat_eof_done
+
+; If -n is active and at_bol is set, flush out_buf if needed and emit "   12 ".
+; Preserves D0, D4, D5, A0. Returns D0 = 0 on success (or QDOS error).
+cat_maybe_num          tst.b   cat_opt_num(a3)
+        beq.s   cat_mn_ok
+        tst.b   cat_at_bol(a3)
+        beq.s   cat_mn_ok
+        clr.b   cat_at_bol(a3)
+        movem.l d0/d4-d5/a0,-(a7)
+        lea     cat_in_buf-16(a3),a0   ; ensure >= 16 bytes free in out_buf
+        cmpa.l  a0,a1
+        bcs.s   cat_mn_format
+        bsr     cat_flush_out
+        bne.s   cat_mn_done
+cat_mn_format          move.l  cat_line_num(a3),d0
+        addq.l  #1,cat_line_num(a3)
+        lea     cat_num_powers(pc),a0
+        moveq   #0,d5              ; leading-zero suppression flag
+        moveq   #3,d4              ; 4 power-of-10 digits (10000..10)
+cat_mn_digit           moveq   #0,d1
+        move.l  (a0)+,d2
+cat_mn_sub             cmp.l   d2,d0
+        bcs.s   cat_mn_emit
+        sub.l   d2,d0
+        addq.w  #1,d1
+        bra.s   cat_mn_sub
+cat_mn_emit            or.b    d1,d5
+        bne.s   cat_mn_asc
+        move.b  #-16,d1            ; space after adding '0'
+cat_mn_asc             addi.b  #48,d1
+        move.b  d1,(a1)+
+        dbra    d4,cat_mn_digit
+        addi.b  #48,d0             ; units digit (always printed)
+        move.b  d0,(a1)+
+        move.b  #' ',(a1)+
+        addq.w  #6,cat_col_cnt(a3)     ; 6-char line number prefix occupies 6 columns
+        moveq   #0,d0
+cat_mn_done            movem.l (a7)+,d0/d4-d5/a0
+        rts
+cat_mn_ok              cmp.b   d0,d0
+        rts
+
+; Send out_buf..A1 to channel A4 and reset A1 = out_buf.
+; Preserves D4, D5, A0. Returns D0 = QDOS status (Z flag set on 0).
+cat_flush_out          movem.l d4-d5/a0,-(a7)
+        move.l  a1,d2
+        lea     cat_out_buf(a3),a1
+        sub.l   a1,d2
+        beq.s   cat_fo_ok
+        bsr     write_output
+        lea     cat_out_buf(a3),a1
+        movem.l (a7)+,d4-d5/a0
+        rts
+cat_fo_ok              moveq   #0,d0
+        movem.l (a7)+,d4-d5/a0
+        rts
+
+; Query character dimensions using the window's current character size.
+cat_init_page          tst.b   cat_opt_page(a3)
+        beq.s   cat_ip_done
+        movea.l a4,a0
+        lea     cat_in_buf(a3),a1
+        moveq   #-1,d3
+        moveq   #cat_iow_chrq,d0
+        trap    #3
+        tst.l   d0
+        bne.s   cat_ip_disable
+        move.w  cat_in_buf(a3),d0
+        beq.s   cat_ip_disable
+        move.w  d0,cat_page_cols(a3)
+        cmpi.b  #2,cat_opt_page(a3)
+        beq.s   cat_ip_done            ; explicit -pN supplies the row count
+        move.w  cat_in_buf+2(a3),d0
+        cmpi.w  #2,d0
+        bcs.s   cat_ip_disable
+        subq.w  #1,d0              ; reserve a row for the prompt
+        move.w  d0,cat_page_lim(a3)
+        rts
+cat_ip_disable         clr.b   cat_opt_page(a3)
+cat_ip_done            rts
+
+; A full row wraps on the next printable byte. An explicit LF ends
+; the row itself, even when the last character filled the window width.
+cat_wrap_row           tst.b   cat_opt_page(a3)
+        beq.s   cat_wr_ok
+        move.w  cat_col_cnt(a3),d1
+        cmp.w   cat_page_cols(a3),d1
+        bcs.s   cat_wr_ok
+        clr.w   cat_col_cnt(a3)
+        move.l  d0,-(a7)
+        bsr     cat_on_newline
+        bsr     cat_maybe_page
+        movem.l (a7)+,d0           ; preserve the input byte and status flags
+        rts
+cat_wr_ok              cmp.b   d0,d0
+        rts
+
+cat_before_byte        move.l  d0,-(a7)
+        bsr     cat_maybe_page
+        movem.l (a7)+,d0
+        rts
+
+cat_on_newline         addq.w  #1,cat_page_cnt(a3)
+        rts
+
+; Before emitting more text, flush and wait if the current page is full.
+; Preserves D4, D5, A0. Returns D0 = 0 to continue, 1 to quit, <0 on I/O error.
+cat_maybe_page         tst.b   cat_opt_page(a3)
+        beq     cat_on_ok
+        move.w  cat_page_cnt(a3),d0
+        cmp.w   cat_page_lim(a3),d0
+        bcs.s   cat_on_ok
+        clr.w   cat_page_cnt(a3)
+        movem.l d4-d5/a0,-(a7)
+        bsr     cat_flush_out
+        bne.s   cat_on_err
+        lea     cat_more_msg(pc),a1
+        moveq   #10,d2
+        bsr     write_output
+        bne.s   cat_on_err
+cat_on_wait            movea.l a4,a0
+        moveq   #-1,d3
+        moveq   #cat_io_fbyt,d0
+        trap    #3
+        tst.l   d0
+        bne.s   cat_on_err
+        cmpi.b  #' ',d1            ; SPACE -> next page
+        beq.s   cat_on_cont
+        cmpi.b  #10,d1             ; ENTER -> next page
+        beq.s   cat_on_cont
+        tst.b   d1                 ; CTRL-SPACE ($00) -> quit
+        beq.s   cat_on_quit
+        cmpi.b  #27,d1             ; ESC ($1B) -> quit
+        beq.s   cat_on_quit
+        ori.b   #$20,d1
+        cmpi.b  #'q',d1            ; Q / q -> quit
+        bne.s   cat_on_wait
+cat_on_quit            bsr     write_newline
+        lea     cat_out_buf(a3),a1
+        moveq   #1,d0
+        movem.l (a7)+,d4-d5/a0
+        rts
+cat_on_cont            bsr     write_newline
+        lea     cat_out_buf(a3),a1
+        moveq   #0,d0
+        movem.l (a7)+,d4-d5/a0
+        rts
+cat_on_err             lea     cat_out_buf(a3),a1
+        movem.l (a7)+,d4-d5/a0
+        rts
+cat_on_ok              moveq   #0,d0
+        rts
+
+cat_eof_done           moveq   #0,d6
+
+cat_close_file         movea.l a5,a0
+        moveq   #cat_ql_io_close,d0
+        trap    #2
+        move.l  d6,d0
+
+cat_return           rts
+
+cat_bad_param          moveq   #ql_err_bp,d0
+        bra.s   cat_return
+
+; Apply DATA_USE to relative paths. QDOS device prefixes have the
+; form xxxN_ (or nN_ for the network device), where N is a digit.
+cat_resolve_path       move.w  (a3),d1
+        cmpi.w  #3,d1
+        bcs.s   cat_rp_default
+        move.b  2(a3),d0
+        ori.b   #$20,d0
+        cmpi.b  #'n',d0
+        bne.s   cat_rp_device
+        cmpi.b  #'_',4(a3)
+        bne.s   cat_rp_device
+        move.b  3(a3),d0
+        bra.s   cat_rp_digit
+cat_rp_device          cmpi.w  #5,d1
+        bcs.s   cat_rp_default
+        cmpi.b  #'_',6(a3)
+        bne.s   cat_rp_default
+        lea     2(a3),a0
+        moveq   #2,d2
+cat_rp_letter          move.b  (a0)+,d0
+        ori.b   #$20,d0
+        subi.b  #'a',d0
+        cmpi.b  #25,d0
+        bhi.s   cat_rp_default
+        dbra    d2,cat_rp_letter
+        move.b  (a0),d0
+cat_rp_digit           subi.b  #'0',d0
+        cmpi.b  #9,d0
+        bls.s   cat_rp_done
+
+cat_rp_default
+        move.l  cat_sv_datad(a5),d0
+        beq.s   cat_rp_done
+        movea.l d0,a0
+        move.w  (a0)+,d2           ; D2 = length of DATA_USE string
+        beq.s   cat_rp_done
+        move.w  d1,d0
+        add.w   d2,d0
+        cmpi.w  #cat_path_len-2,d0
+        bhi.s   cat_rp_done            ; too long, leave as-is for IO.OPEN
+
+        ; Shift existing filename right by D2 bytes to make room at 2(A3).
+        lea     2(a3,d1.w),a1      ; old end
+        lea     2(a3,d0.w),a2      ; new end
+        move.w  d1,d3
+        subq.w  #1,d3
+cat_rp_shift           move.b  -(a1),-(a2)
+        dbra    d3,cat_rp_shift
+
+        ; Copy DATA_USE prefix into 2(A3).
+        lea     2(a3),a1
+        move.w  d2,d3
+        subq.w  #1,d3
+cat_rp_prefix          move.b  (a0)+,(a1)+
+        dbra    d3,cat_rp_prefix
+        move.w  d0,(a3)
+cat_rp_done            rts
+
+; Parse a viewer option and resume the shared argument parser.
+cat_arg_option         move.b  (a1)+,d0
+        cmpi.b  #'n',d0
+        beq.s   cat_arg_opt_n
+        cmpi.b  #'p',d0
+        bne     bad_param
+        move.b  #1,cat_opt_page(a3)    ; default to auto window height
+        moveq   #0,d1              ; parse optional digits after -p
+        moveq   #0,d2
+cat_page_digit         cmpa.l  a2,a1
+        beq.s   cat_page_done
+        move.b  (a1),d0
+        subi.b  #'0',d0
+        bcs.s   cat_page_done
+        cmpi.b  #9,d0
+        bhi.s   cat_page_done
+        addq.l  #1,a1
+        moveq   #1,d2
+        cmpi.w  #999,d1
+        bhi     bad_param
+        mulu.w  #10,d1
+        ext.w   d0
+        add.w   d0,d1
+        bra.s   cat_page_digit
+cat_page_done          tst.w   d2
+        beq     arg_more       ; no digits -> keep auto window height
+        tst.w   d1
+        beq     bad_param          ; an explicit page size must be positive
+cat_page_set           move.w  d1,cat_page_lim(a3)
+        move.b  #2,cat_opt_page(a3)    ; explicit -pN overrides auto height
+        bra     arg_more
+cat_arg_opt_n          move.b  #1,cat_opt_num(a3)
+        bra     arg_more
+
+cat_num_powers   dc.l   10000,1000,100,10
+cat_more_msg     dc.b   '-- More --'
