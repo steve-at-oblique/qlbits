@@ -39,20 +39,24 @@ init               lea     proc_tab(pc),a1
 init_done          movem.l (a7)+,d0-d3/a0-a1/a4
         rts
 
-install_banner     dc.b    'QLbits 1.1.0 installed: CAT, LS',10
+install_banner     dc.b    'QLbits 1.2.0 installed: CAT, LS, CP',10
         dc.b    'Copyright 2026 Steve Jennen, BSD 2-Clause',10
 install_end
 
-proc_tab           dc.w    2
+proc_tab           dc.w    3
 cat_slot           dc.w    cat_cmd-cat_slot
         dc.b    3,'CAT'
 ls_slot            dc.w    ls_cmd-ls_slot
         dc.b    2,'LS',0
+cp_slot            dc.w    cp_cmd-cp_slot
+        dc.b    2,'CP',0
         dc.w    0,0,0
 
 cat_cmd          moveq   #0,d7
         bra.s   command
 ls_cmd           moveq   #1,d7
+        bra.s   command
+cp_cmd           moveq   #2,d7
 command            move.l  a5,d0
         sub.l   a3,d0
         cmpi.l  #16*8,d0
@@ -110,6 +114,15 @@ bare_name          moveq   #0,d0
 path_arg           tst.w   d6
         beq     argument_error
         moveq   #0,d2              ; unquoted option or channel text
+        cmpi.w  #2,run_kind(a4)
+        bne.s   arg_prefix
+        move.l  arg_end(a4),d0
+        sub.l   arg_cur(a4),d0
+        cmpi.l  #8,d0
+        bne.s   arg_prefix
+        tst.w   cmd_len(a4)         ; one CP argument is a command line
+        beq.s   arg_room
+arg_prefix
         move.b  0(a6,a1.l),d0
         cmpi.b  #'-',d0
         beq.s   arg_room
@@ -147,8 +160,8 @@ path_copy          move.b  0(a6,a1.l),d0
         dbra    d1,path_copy
         tst.b   d2
         beq.s   arg_save
-        tst.w   run_kind(a4)
-        beq.s   quote_end
+        cmpi.w  #1,run_kind(a4)
+        bne.s   quote_end
         cmpi.w  #4,d6               ; normalize a bare device such as WIN1
         bne.s   quote_end
         cmpi.b  #'1',d0
@@ -192,7 +205,11 @@ run_command        movem.l a4/a6,-(a7)
         bne.s   run_ls
         bsr     cat_run
         bra.s   engine_done
-run_ls             bsr     ls_run
+run_ls             cmpi.w  #2,run_kind(a4)
+        beq.s   run_cp
+        bsr     ls_run
+        bra.s   engine_done
+run_cp             bsr     cp_run
 engine_done        movem.l (a7)+,a4/a6
         bra.s   release_work
 
@@ -272,7 +289,13 @@ chan_fail          rts
 
 arg_path           tst.w   (a3)
         bne     bad_param          ; only one path operand
-        lea     2(a3),a0
+        bsr.s   parse_operand
+        tst.l   d0
+        beq     arg_next
+        rts
+
+; Read one quoted or unquoted pathname into A3.
+parse_operand      lea     2(a3),a0
         moveq   #0,d1              ; number of path bytes
         moveq   #0,d2              ; closing quote for a quoted path
         cmpi.b  #34,d0
@@ -303,7 +326,6 @@ path_end           tst.b   d2
         tst.w   d1
         beq   bad_param
         move.w  d1,(a3)
-        bra     arg_next
 args_done          moveq   #0,d0
         rts
 is_space           move.b  (a1),d0

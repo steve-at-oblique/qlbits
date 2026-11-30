@@ -1,7 +1,7 @@
-# QLbits 1.1.0
+# QLbits 1.2.0
 
 A resident Motorola 68000 SuperBASIC toolkit for the Sinclair QL. Load the raw
-binary once per boot. `CAT` and `LS` run synchronously and can be called
+binary once per boot. `CAT`, `LS`, and `CP` run synchronously and can be called
 directly from BASIC. The only file needed at startup is `qlbits_rext`.
 
 ## Load and try it
@@ -16,7 +16,7 @@ On stock QDOS, use the byte count of the binary you are loading. Use the same
 device where you copied the binary, such as `mdv1_` on an unexpanded QL.
 
 ```basic
-a = RESPR(3544)
+a = RESPR(5022)
 LBYTES mdv1_qlbits_rext,a
 CALL a
 ```
@@ -42,7 +42,7 @@ CLOSE #3
 PRINT "Back in BASIC"
 ```
 
-Both commands default to BASIC channel #1. Pass a string such as `"#3"`
+`CAT` and `LS` default to BASIC channel #1. Pass a string such as `"#3"`
 to select another open BASIC channel. The caller opens and closes that
 channel. `CAT` normalizes line endings, optionally numbers lines with
 `-n`, and supports pagination with `-p` or `-p15` on a window. `LS`
@@ -50,3 +50,35 @@ accepts a device, a directory, or a filename prefix. It sorts by name
 (`-n`), size (`-s`), or date (`-t`), with `-r` for reverse order.
 Use `-1` for names only, `-C` for columns, or `-C3` for wide columns.
 With no path, `LS` uses `DATA_USE` when set and `MDV1_` on stock QDOS.
+
+## Copy files with CP
+
+```basic
+CP win1_boot,win2_
+CP "win1_boot win2_"
+CP "-f win1_boot win2_"
+CP win1_boot,win2_fred
+```
+
+Pass two BASIC arguments or one string containing the command line. A
+destination ending in `_` uses the source filename without its device or
+parent directories. For example, `CP snl8_qlbits_qlbits_rext,snl6_` copies
+to `snl6_qlbits_rext` when `snl8_qlbits_` is a directory. Use two BASIC
+arguments for filenames containing spaces.
+
+If the destination exists, CP asks on BASIC channel #0, for example
+`win1_qlvi already exists. Overwrite (Y/N)?`. Enter `Y` or `y` to
+replace it immediately. Press `N`, `n`, or ENTER to keep it. Use `-f` for
+unattended overwrites in BOOT files and other programs.
+
+CP preserves the executable type and data space in the QDOS header. It
+also copies dates and the file version on drivers that support setting
+them. CP works without Toolkit II.
+
+For an overwrite, CP makes a complete temporary copy on the destination
+device first. On rename-capable drivers it keeps the old file as a backup
+until the replacement is in place. If restoring the old name also fails,
+the original remains under a `bp000`–`bp009` name on that device. On
+drivers without rename, including stock microdrive hardware, CP has to write
+the final copy in place after staging it. A failure during that final write
+can lose the old destination.

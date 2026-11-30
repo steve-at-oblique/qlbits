@@ -1,0 +1,565 @@
+; Copyright (c) 2026 Steve Jennen
+; SPDX-License-Identifier: BSD-2-Clause
+
+cp_src      equ 0
+cp_dst      equ cp_src+66
+cp_stage    equ cp_dst+66
+cp_backup   equ cp_stage+16
+cp_header   equ cp_backup+16
+cp_hsize    equ cp_header+64
+cp_buffer   equ cp_hsize+2
+cp_bufsize  equ 256
+cp_dir      equ cp_buffer+cp_bufsize
+
+; A3 is the workspace, A5/A6 are input/output channels after parsing.
+; During replacement A4 holds the exclusive channel to the old destination.
+cp_run     movea.l a0,a3
+        movea.l a2,a5
+        moveq   #0,d7              ; force flag
+        moveq   #0,d0
+        move.w  (a1)+,d0
+        lea     0(a1,d0.l),a2
+        bsr     cp_token
+        bmi     bad_param
+        cmpi.b  #'-',d0
+        bne.s   cp_source
+        bsr     cp_token
+        bmi     bad_param
+        cmpi.b  #'f',d0
+        bne     bad_param
+        cmpa.l  a2,a1
+        beq     bad_param
+        bsr     is_space
+        bne     bad_param
+        moveq   #1,d7
+        bsr     cp_token
+        bmi     bad_param
+cp_source  bsr     parse_operand
+        tst.l   d0
+        bne     cp_return
+        bsr     cp_token
+        bmi     bad_param
+        lea     cp_dst(a3),a3
+        bsr     parse_operand
+        lea     -cp_dst(a3),a3
+        tst.l   d0
+        bne     cp_return
+        cmpa.l  a2,a1
+        beq.s   cp_resolve
+        bsr     cp_skip_space
+        cmpa.l  a2,a1
+        bne     bad_param
+
+cp_resolve movea.l a5,a4             ; keep interpreter for the prompt
+        moveq   #0,d0
+        trap    #1
+        movea.l a0,a5
+        bsr     cat_resolve_path
+        lea     cp_dst(a3),a3
+        bsr     cat_resolve_path
+        lea     -cp_dst(a3),a3
+        ; A device or directory prefix ending in '_' takes the source leaf.
+        lea     cp_dst+2(a3),a1
+        move.w  cp_dst(a3),d2
+        adda.w  d2,a1
+        cmpi.b  #'_',-1(a1)
+        bne     cp_compare
+        bsr     cp_basename
+        ble     bad_param
+        lea     cp_dst+2(a3),a1
+        move.w  cp_dst(a3),d2
+        adda.w  d2,a1
+        add.w   d1,d2
+        cmpi.w  #path_max,d2
+        bhi     bad_param
+        move.w  d2,cp_dst(a3)
+        subq.w  #1,d1
+cp_append  move.b  (a0)+,(a1)+
+        dbra    d1,cp_append
+
+        bra     cp_compare
+
+; Find the basename by walking directory records. A flat exact match
+; takes precedence over a directory prefix, and the longest prefix wins.
+; D4 is the current basename offset, D5 the best directory separator.
+cp_basename
+        lea     cp_src+2(a3),a0
+        bsr     cp_device
+        move.w  d1,d6
+        move.w  d1,d4
+        tst.w   d6
+        beq     cp_base_done
+cp_base_dir
+        lea     cp_src+2(a3,d4.w),a0
+        move.w  cp_src(a3),d1
+        sub.w   d4,d1
+        subq.w  #2,d1              ; an ending underscore is part of the name
+        bmi     cp_base_done
+cp_base_scan
+        cmpi.b  #'_',(a0)+
+        dbeq    d1,cp_base_scan
+        bne     cp_base_done
+
+        move.w  d4,cp_dir(a3)
+        lea     cp_dir+2(a3),a1
+        lea     cp_src+2(a3),a0
+        move.w  d4,d1
+        subq.w  #1,d1
+cp_base_path
+        move.b  (a0)+,(a1)+
+        dbra    d1,cp_base_path
+        lea     cp_dir(a3),a0
+        moveq   #4,d3              ; directory stream
+        bsr     cp_open
+        bne     cp_base_done       ; device without a readable directory
+        movea.l a0,a5
+        move.w  d4,d5
+cp_base_read
+        movea.l a5,a0
+        lea     cp_buffer(a3),a1
+        moveq   #0,d1
+        moveq   #64,d2
+        moveq   #3,d0
+        bsr     cp_io
+        beq.s   cp_base_record
+        cmpi.l  #-10,d0
+        bne.s   cp_base_exact
+        tst.w   d1
+        beq.s   cp_base_close
+cp_base_record
+        cmpi.w  #64,d1
+        bne.s   cp_base_exact
+        tst.l   cp_buffer(a3)
+        beq.s   cp_base_read
+        move.w  cp_buffer+14(a3),d1
+        beq.s   cp_base_read
+        cmpi.w  #36,d1
+        bhi.s   cp_base_read
+        lea     cp_buffer+16(a3),a1
+        lea     cp_src+2(a3,d6.w),a0
+        move.w  d6,d3
+        bsr.s   cp_match_name
+        beq.s   cp_base_match
+        cmp.w   d4,d6
+        beq.s   cp_base_read
+        ; Some drivers return names relative to the open directory.
+        lea     cp_buffer+16(a3),a1
+        lea     cp_src+2(a3,d4.w),a0
+        move.w  cp_buffer+14(a3),d1
+        move.w  d4,d3
+        bsr.s   cp_match_name
+        bne.s   cp_base_read
+cp_base_match
+        cmp.w   cp_src(a3),d3
+        beq.s   cp_base_exact
+        cmpi.b  #-1,cp_buffer+5(a3)
+        bne.s   cp_base_read
+        cmpi.b  #'_',(a0)
+        bne.s   cp_base_read
+        addq.w  #1,d3
+        cmp.w   d5,d3
+        bls.s   cp_base_read
+        cmp.w   cp_src(a3),d3
+        bcc.s   cp_base_read
+        move.w  d3,d5
+        bra.s   cp_base_read
+cp_base_exact
+        move.w  d4,d5
+cp_base_close
+        moveq   #0,d0
+        movea.l a5,a0
+        bsr     cp_close
+        cmp.w   d4,d5
+        beq.s   cp_base_done
+        move.w  d5,d4
+        bra     cp_base_dir
+cp_base_done
+        lea     cp_src+2(a3,d4.w),a0
+        move.w  cp_src(a3),d1
+        sub.w   d4,d1
+        rts
+
+; Compare a directory record against the source at offset D3.
+; On a match, D3 and A0 point just after the matched prefix.
+cp_match_name
+        add.w   d1,d3
+        cmp.w   cp_src(a3),d3
+        bhi.s   cp_name_mismatch
+cp_name_byte
+        move.b  (a0)+,d0
+        move.b  (a1)+,d2
+        bsr     cp_fold
+        exg     d0,d2
+        bsr     cp_fold
+        cmp.b   d0,d2
+        bne.s   cp_name_return
+        subq.w  #1,d1
+        bne.s   cp_name_byte
+cp_name_return
+        rts
+cp_name_mismatch
+        moveq   #-1,d0
+        rts
+
+cp_compare move.w  cp_src(a3),d1
+        cmp.w   cp_dst(a3),d1
+        bne.s   cp_open_source
+        lea     cp_src+2(a3),a0
+        lea     cp_dst+2(a3),a1
+        moveq   #0,d3
+        bsr     cp_match_name
+        bne.s   cp_open_source
+        bra     bad_param
+
+cp_open_source
+        movea.l a3,a0
+        moveq   #1,d3              ; shared input, held through replacement
+        bsr     cp_open
+        bne     cp_return
+        movea.l a0,a5
+        lea     cp_header(a3),a1
+        moveq   #0,d1
+        moveq   #64,d2
+        moveq   #$47,d0            ; IOF.RHDR
+        bsr     cp_io
+        bne     cp_close_source
+        cmpi.w  #14,d1
+        bcs     cp_bad_source
+        move.w  d1,cp_hsize(a3)
+        tst.l   cp_header(a3)
+        bmi     cp_bad_source
+        cmpi.b  #-1,cp_header+5(a3) ; directory
+        beq     cp_bad_source
+
+        lea     cp_dst(a3),a0
+        moveq   #2,d3              ; create only if absent
+        bsr     cp_open
+        beq     cp_new
+        cmpi.l  #-8,d0             ; already exists
+        bne     cp_close_source
+        tst.b   d7
+        bne.s   cp_lock_old
+        bsr     cp_confirm
+        bne     cp_close_source
+        tst.b   d1
+        beq     cp_close_source
+
+cp_lock_old
+        lea     cp_dst(a3),a0
+        moveq   #0,d3              ; exclusive, also guards driver aliases
+        bsr     cp_open
+        bne     cp_close_source
+        movea.l a0,a4
+        lea     cp_buffer(a3),a1
+        moveq   #0,d1
+        moveq   #64,d2
+        moveq   #$47,d0
+        bsr     cp_io
+        bne     cp_close_old
+        cmpi.w  #14,d1
+        bcs.s   cp_bad_old
+        cmpi.b  #-1,cp_buffer+5(a3)
+        bne.s   cp_make_stage
+cp_bad_old moveq   #ql_err_bp,d0
+        bra     cp_close_old
+
+cp_make_stage
+        ; These names are on the destination device. Create/rename tests
+        ; collisions in the driver without touching an unrelated file.
+        lea     cp_dst+2(a3),a0
+        lea     cp_stage(a3),a1
+        lea     cp_backup(a3),a2
+        bsr     cp_device
+        tst.w   d1
+        beq     cp_bad_old
+        move.w  d1,d2
+        addq.w  #5,d2
+        move.w  d2,(a1)+
+        move.w  d2,(a2)+
+        subq.w  #1,d1
+cp_temp_dev
+        move.b  (a0)+,d0
+        move.b  d0,(a1)+
+        move.b  d0,(a2)+
+        dbra    d1,cp_temp_dev
+        move.b  #'c',(a1)+
+        move.b  #'b',(a2)+
+        move.l  #'p000',(a1)
+        move.l  #'p000',(a2)
+        lea     3(a1),a2
+cp_stage_try
+        lea     cp_stage(a3),a0
+        moveq   #2,d3
+        bsr     cp_open
+        beq.s   cp_stage_copy
+        cmpi.l  #-8,d0
+        bne     cp_close_old
+        addq.b  #1,(a2)
+        cmpi.b  #'9',(a2)
+        bls.s   cp_stage_try
+        bra     cp_close_old
+
+cp_stage_copy
+        bsr     cp_transfer
+        bsr     cp_finish_output
+        bne     cp_remove_stage
+        lea     cp_stage(a3),a0
+        moveq   #0,d3
+        bsr     cp_open
+        bne     cp_remove_stage
+        movea.l a0,a6
+        lea     cp_backup(a3),a1
+        moveq   #0,d2
+        move.w  (a1),d2
+        lea     1(a1,d2.w),a2
+cp_backup_try
+        movea.l a4,a0
+        lea     cp_backup(a3),a1
+        bsr     cp_rename
+        beq.s   cp_publish
+        cmpi.l  #-8,d0
+        bne.s   cp_rename_error
+        addq.b  #1,(a2)
+        cmpi.b  #'9',(a2)
+        bls.s   cp_backup_try
+cp_rename_error
+        movea.l a6,a0
+        bsr     cp_close
+        cmpi.l  #-19,d0             ; rename not implemented
+        beq.s   cp_legacy
+        cmpi.l  #ql_err_bp,d0       ; original QDOS unknown trap
+        bne.s   cp_remove_stage
+
+cp_legacy
+        ; Stock drivers without rename can only replace in place.
+        ; The stage has already verified the complete read and write.
+        lea     cp_stage(a3),a0
+        bsr     cp_delete
+        bne.s   cp_close_old
+        movea.l a4,a0
+        bsr     cp_close
+        bne     cp_close_source
+        movea.l a5,a0
+        moveq   #0,d1
+        moveq   #$42,d0             ; IOF.POSA
+        bsr     cp_io
+        bne     cp_close_source
+        lea     cp_dst(a3),a0
+        moveq   #3,d3              ; overwrite through driver locking
+        bsr     cp_open
+        bne     cp_close_source
+        bra.s   cp_new
+
+cp_publish movea.l a6,a0
+        lea     cp_dst(a3),a1
+        bsr     cp_rename
+        bne.s   cp_restore
+        movea.l a6,a0
+        bsr     cp_close
+        bne     cp_close_old        ; retain backup after a close error
+        movea.l a4,a0
+        bsr     cp_close
+        bne     cp_close_source
+        lea     cp_backup(a3),a0
+        bsr     cp_delete
+        bra     cp_close_source
+
+cp_restore move.l  d0,-(a7)
+        movea.l a4,a0
+        lea     cp_dst(a3),a1
+        bsr     cp_rename           ; retain backup if restoration fails
+        movea.l a6,a0
+        bsr     cp_close
+        move.l  (a7)+,d0
+cp_remove_stage
+        lea     cp_stage(a3),a0
+        bsr     cp_erase
+cp_close_old
+        movea.l a4,a0
+        bra.s   cp_close_both
+
+cp_new     bsr     cp_transfer
+        bsr     cp_finish_output
+        beq.s   cp_close_source
+        lea     cp_dst(a3),a0
+        bsr     cp_erase
+        bra.s   cp_close_source
+
+cp_bad_source
+        moveq   #ql_err_bp,d0
+cp_close_source
+        movea.l a5,a0
+        bra     cp_close
+cp_close_both
+        bsr     cp_close
+        bra.s   cp_close_source
+
+cp_transfer
+        movea.l a0,a6
+        lea     cp_header(a3),a1
+        moveq   #14,d2             ; SNLTCP also checks the header buffer size
+        moveq   #$46,d0            ; IOF.SHDR writes the portable 14 bytes
+        bsr     cp_io
+        bne     cp_return
+        move.l  cp_header(a3),d6
+cp_copy_block
+        tst.l   d6
+        beq.s   cp_flush
+        move.l  #cp_bufsize,d2
+        cmp.l   d2,d6
+        bcc.s   cp_read
+        move.l  d6,d2
+cp_read    movea.l a5,a0
+        lea     cp_buffer(a3),a1
+        moveq   #0,d1
+        moveq   #3,d0              ; IO.FMUL
+        bsr     cp_io
+        bne     cp_return
+        cmp.w   d2,d1
+        bne.s   cp_short
+        sub.l   d2,d6
+        movea.l a6,a0
+        lea     cp_buffer(a3),a1
+        moveq   #0,d1
+        moveq   #7,d0              ; IO.SMUL
+        bsr     cp_io
+        bne     cp_return
+        cmp.w   d2,d1
+        beq.s   cp_copy_block
+cp_short   moveq   #-13,d0         ; incomplete transfer
+        rts
+cp_flush   movea.l a6,a0
+        moveq   #$41,d0            ; IOF.FLUSH
+        bsr     cp_io
+        bne     cp_return
+        cmpi.w  #64,cp_hsize(a3)
+        bcs     cp_ok
+        moveq   #0,d2              ; update date
+        move.l  cp_header+$34(a3),d1
+        bsr.s   cp_date
+        bne     cp_return
+        moveq   #2,d2              ; backup date
+        move.l  cp_header+$3c(a3),d1
+        bsr.s   cp_date
+        bne     cp_return
+        moveq   #0,d1
+        move.w  cp_header+$38(a3),d1
+        beq.s   cp_ok
+        moveq   #$4e,d0            ; IOF.VERS
+        bra.s   cp_optional
+cp_date    tst.l   d1              ; zero means unset in a header
+        beq.s   cp_ok
+        moveq   #$4c,d0            ; IOF.DATE
+cp_optional
+        movea.l a6,a0
+        bsr     cp_io
+        cmpi.l  #-19,d0            ; optional Level 2 or 3 calls
+        beq.s   cp_ok
+        cmpi.l  #ql_err_bp,d0
+        bne.s   cp_status
+cp_ok      moveq   #0,d0
+        rts
+
+cp_finish_output
+        movea.l a6,a0
+cp_close   move.l  d0,-(a7)
+        moveq   #2,d0
+        trap    #2
+        move.l  (a7)+,d1
+        beq.s   cp_status
+        move.l  d1,d0
+        rts
+cp_erase   move.l  d0,-(a7)
+        bsr.s   cp_delete
+        move.l  (a7)+,d0
+        rts
+cp_delete  moveq   #4,d0
+        trap    #2
+        bra.s   cp_status
+cp_open    moveq   #-1,d1
+        moveq   #1,d0
+        trap    #2
+        bra.s   cp_status
+cp_rename  moveq   #$4a,d0
+cp_io      moveq   #-1,d3
+        trap    #3
+cp_status  tst.l   d0
+cp_return  rts
+
+cp_confirm movea.l a4,a0
+        moveq   #0,d1
+        bsr     basic_channel
+        tst.l   d0
+        bne     cp_return
+        lea     cp_dst+2(a3),a1
+        move.w  cp_dst(a3),d2
+        bsr     write_output
+        bne     cp_return
+        lea     cp_question(pc),a1
+        moveq   #cp_question_end-cp_question,d2
+        bsr     write_output
+        bne     cp_return
+cp_get_key movea.l a4,a0
+        moveq   #1,d0              ; IO.FBYTE reads a single keystroke
+        bsr     cp_io
+        bne.s   cp_return
+        moveq   #0,d6
+        cmpi.b  #10,d1             ; ENTER
+        beq.s   cp_end_prompt
+        cmpi.b  #13,d1
+        beq.s   cp_end_prompt
+        ori.b   #$20,d1
+        cmpi.b  #'n',d1
+        beq.s   cp_end_prompt
+        cmpi.b  #'y',d1
+        bne.s   cp_get_key
+        moveq   #1,d6
+cp_end_prompt
+        bsr     write_newline
+        move.l  d6,d1
+        bra.s   cp_status
+
+cp_token   bsr.s   cp_skip_space
+        cmpa.l  a2,a1
+        bne.s   cp_token_byte
+        moveq   #ql_err_bp,d0
+        rts
+cp_token_byte
+        moveq   #0,d0
+        move.b  (a1)+,d0
+        tst.l   d0
+        rts
+cp_skip_space
+        cmpa.l  a2,a1
+        beq     cp_return
+        bsr     is_space
+        bne     cp_return
+        addq.l  #1,a1
+        bra.s   cp_skip_space
+
+; Device prefixes have the form xxxN_ or nN_.
+cp_device  moveq   #3,d1
+        cmpi.b  #'_',2(a0)
+        beq.s   cp_dev_digit
+        moveq   #5,d1
+        cmpi.b  #'_',4(a0)
+        bne.s   cp_no_device
+cp_dev_digit
+        move.b  -2(a0,d1.w),d0
+        subi.b  #'0',d0
+        cmpi.b  #9,d0
+        bls.s   cp_dev_done
+cp_no_device
+        moveq   #0,d1
+cp_dev_done rts
+
+cp_fold    cmpi.b  #'A',d0
+        bcs.s   cp_fold_done
+        cmpi.b  #'Z',d0
+        bhi.s   cp_fold_done
+        ori.b   #$20,d0
+cp_fold_done rts
+
+cp_question dc.b ' already exists. Overwrite (Y/N)? '
+cp_question_end
+        even
