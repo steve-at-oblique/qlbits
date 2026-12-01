@@ -1,0 +1,555 @@
+; Copyright (c) 2026 Steve Jennen
+; SPDX-License-Identifier: BSD-2-Clause
+; History for the verified JS, JSU and Minerva 1.98a1 ROMs.
+h_depth     equ 20
+h_js_editor equ $e80
+h_min_editor equ $669a
+h_min_io    equ $66a2
+h_min_entry equ h_min_io-h_min_editor
+h_min_caller equ 12
+h_min_trap_pc equ 62
+hp_io       equ 0
+hp_editor   equ 2
+hp_size     equ 4
+hp_entry    equ 6
+hp_qout     equ 8
+hp_trap     equ 10
+hp_prompt   equ 12
+hp_dispatch equ 14
+hp_retry    equ 16
+hp_stack    equ 18
+hp_sum      equ 20
+hp_offsets  equ 24
+hp_count    equ 26
+hp_targets  equ 28
+h_alloc     equ $c0
+h_release   equ $c2
+h_data      equ 16
+h_len       equ 12
+h_pos       equ 14
+
+; The driver pointer at channel+4 points 24 bytes into its definition.
+; Only this existing CON channel uses the shadow definition.
+h_driver           dc.l 0
+        dc.l 0                     ; I/O routine, initialized on install
+        dc.l 0                     ; open slot is unused
+        dc.l 0                     ; original CON close routine
+h_original         dc.l 0
+h_profile          dc.l 0
+h_editor           dc.l 0
+h_active           dc.b 0
+h_growing          dc.b 0
+h_first            dc.w 0
+h_count            dc.w 0
+h_current          dc.w 0
+h_draft            dc.l 0
+h_replay           dc.l 0
+h_right            dc.w 0
+h_delete           dc.w 0
+h_insert           dc.w 0
+h_left             dc.w 0
+h_slots            dcb.l h_depth,0
+
+; A4 contains the #0 channel ID. Use the matching profile and keep the
+; original console if the version, layout or driver does not match.
+history_init
+        movem.l d0-d7/a0-a5,-(a7)
+        moveq   #0,d0
+        trap    #1
+        cmpi.l  #$d2540000,(a0)
+        bne     h_init_done
+        tst.l   d1                 ; main SuperBASIC job only
+        bne     h_init_done
+        move.l  h_editor(pc),d0
+        bne     h_init_done
+        lea     h_js(pc),a3
+        cmpi.l  #'1.10',d2
+        beq.s   h_check_layout
+        lea     h_jsu(pc),a3
+        cmpi.l  #'1U10',d2
+        beq.s   h_check_layout
+        cmpi.l  #'1.98',d2
+        beq.s   h_check_minerva
+        cmpi.l  #'1G98',d2
+        bne     h_init_done
+h_check_minerva    lea h_minerva(pc),a3
+        cmpi.w  #'a1',$66e
+        bne     h_init_done
+        cmpi.l  #$4eba99b0,$852c  ; SBASIC prompt calls BP.RDBUF
+        bne     h_init_done
+        cmpi.l  #$619e74fb,$1ef6  ; BP.RDBUF calls the trap helper
+        bne     h_init_done
+        cmpi.l  #$76ff4e43,$1e44
+        bne     h_init_done
+        move.w  h_min_io,d0
+        cmpi.w  #$7809,d0
+        beq.s   h_check_dispatch
+        cmpi.w  #$aab1,d0         ; sQLux wraps the first screen driver opcode
+        bne     h_init_done
+        bra.s   h_check_dispatch
+
+h_check_layout     movea.w hp_prompt(a3),a1
+        cmpi.w  #$4eba,-4(a1)      ; prompt's PC-relative JSR
+        bne     h_init_done
+        move.w  -2(a1),d0
+        lea     -2(a1,d0.w),a1
+        lea     $26(a1),a1
+        cmpa.w  hp_trap(a3),a1
+        bne     h_init_done
+        cmpi.l  #$4e434a80,-2(a1)  ; line-reader TRAP #3 and status check
+        bne     h_init_done
+h_check_dispatch   movea.w hp_dispatch(a3),a1
+        cmpi.l  #$4e9493d7,-2(a1)
+        bne     h_init_done
+        movea.w hp_retry(a3),a1
+        cmpi.l  #$4e9493df,-2(a1)
+        bne     h_init_done
+        lea     h_profile(pc),a1
+        move.l  a3,(a1)
+        movea.l a0,a5
+        movea.w hp_editor(a3),a0
+        move.w  hp_size(a3),d1
+        lsr.w   #1,d1
+        subq.w  #1,d1
+        moveq   #0,d3
+        tst.w   hp_entry(a3)
+        beq.s   h_sum_init
+        move.w  #h_min_io+2,d3
+h_sum_init         moveq #0,d0
+        moveq   #0,d2
+h_check            rol.l #1,d0
+        move.w  (a0)+,d2
+        cmpa.l  d3,a0
+        bne.s   h_sum_word
+        move.w  #$7809,d2
+h_sum_word         eor.l d2,d0
+        dbra    d1,h_check
+        cmp.l   hp_sum(a3),d0
+        bne     h_init_done
+
+        move.l  a4,d3
+        cmp.w   $72(a5),d3         ; maximum channel table index
+        bhi     h_init_done
+        movea.l $78(a5),a1
+        lsl.w   #2,d3
+        move.l  0(a1,d3.w),d0
+        bmi     h_init_done
+        movea.l d0,a0
+        bsr     h_probe
+        bne     h_init_done
+
+        movea.l h_profile(pc),a3
+        moveq   #0,d1
+        move.w  hp_count(a3),d1
+        mulu    #6,d1
+        add.w   hp_size(a3),d1
+        moveq   #-1,d2
+        moveq   #$18,d0
+        trap    #1
+        tst.l   d0
+        bne     h_init_done
+
+        movea.l a0,a5
+        movea.l h_profile(pc),a3
+        move.l  a0,d0
+        moveq   #0,d1
+        move.w  hp_entry(a3),d1
+        add.l   d1,d0
+        lea     h_editor(pc),a1
+        move.l  d0,(a1)
+        movea.w hp_editor(a3),a1
+        lea     hp_targets(a3),a2
+        move.w  hp_size(a3),d1
+        lsr.w   #1,d1
+        subq.w  #1,d1
+h_copy_rom         move.w (a1)+,(a0)+
+        dbra    d1,h_copy_rom
+        tst.w   hp_entry(a3)
+        beq.s   h_locate_fixups
+        move.w  #$7809,h_min_entry(a5)       ; restore Minerva's dispatch instruction
+h_locate_fixups    move.w hp_offsets(a3),d1
+        lea     0(a3,d1.w),a1
+        move.w  hp_count(a3),d1
+        subq.w  #1,d1
+h_fix              move.w (a1)+,d2
+        lea     0(a5,d2.w),a3
+        move.l  a0,d2
+        sub.l   a3,d2
+        move.w  d2,(a3)
+        move.w  #$4ef9,(a0)+       ; JMP absolute long
+        moveq   #0,d2
+        move.w  (a2)+,d2
+        bne.s   h_fix_target
+        lea     h_key(pc),a3
+        move.l  a3,d2
+h_fix_target       move.l d2,(a0)+
+        dbra    d1,h_fix
+
+        movea.l a4,a0
+        lea     h_install(pc),a2
+        moveq   #9,d0              ; SD.EXTOP installs in supervisor mode
+        moveq   #0,d3
+        trap    #3
+        tst.l   d0
+        beq.s   h_init_done
+        movea.l a5,a0
+        moveq   #$19,d0
+        trap    #1
+        lea     h_editor(pc),a1
+        clr.l   (a1)
+h_init_done        movem.l (a7)+,d0-d7/a0-a5
+        rts
+
+h_probe            movea.l h_profile(pc),a1
+        moveq   #0,d0
+        move.w  hp_io(a1),d0
+        movea.l 4(a0),a2
+        cmp.l   4(a2),d0
+        bne.s   h_wrong_console
+        tst.l   $68(a0)            ; CON has a linked keyboard queue
+        beq.s   h_wrong_console
+        moveq   #0,d0
+        rts
+h_wrong_console    moveq #-15,d0
+        rts
+
+h_install          bsr.s h_probe
+        bne.s   h_install_done
+        movea.l 4(a0),a2
+        lea     h_original(pc),a1
+        move.l  a2,(a1)
+        lea     h_driver(pc),a1
+        move.l  12(a2),12(a1)
+        lea     h_io(pc),a2
+        move.l  a2,4(a1)
+        move.l  a1,4(a0)
+h_install_done     rts
+
+; The relocated driver is used only for the main immediate prompt.
+; Verify the trap's saved PC and the prompt caller on the user stack.
+; The scheduler can retry while another job is current, so use the
+; channel's pending job on retries.
+h_io               cmpi.b #4,d0
+        bne     h_native
+        movea.l h_profile(pc),a3
+        moveq   #0,d4
+        move.w  hp_dispatch(a3),d4
+        cmp.l   (a7),d4
+        bne.s   h_pending
+        move.l  $64(a6),d4
+        cmp.l   $68(a6),d4
+        bne     h_native
+        moveq   #0,d4
+        move.w  hp_trap(a3),d4
+        cmpi.w  #h_min_caller,hp_stack(a3)
+        beq.s   h_min_trap
+        cmp.l   14(a5),d4
+        bra.s   h_trap_checked
+h_min_trap         cmp.l h_min_trap_pc(a7),d4  ; Minerva keeps the exception frame on SSP
+h_trap_checked     bne    h_native
+        move.w  hp_prompt(a3),d4
+        move     usp,a4
+        adda.w  hp_stack(a3),a4
+        lea     h_active(pc),a3
+        cmp.l   (a4),d4
+        bne.s   h_reset_native
+        tst.w   d1
+        beq.s   h_start
+        tst.b   h_growing-h_active(a3)
+        beq.s   h_reset_native
+        clr.b   h_growing-h_active(a3)
+        bra.s   h_edit
+h_start            bsr h_reset
+        st      (a3)
+        bra.s   h_edit
+h_pending          move.w hp_retry(a3),d4
+        cmp.l   (a7),d4
+        bne     h_native
+        lea     h_active(pc),a3
+        tst.b   (a3)
+        beq.s   h_native
+        tst.w   $16(a0)            ; low word of pending job ID
+        bne     h_native
+h_edit             tst.b $33(a6)   ; native console freeze flag
+        bne     h_native
+        movea.l h_editor(pc),a4
+        jsr     (a4)
+        cmpi.l  #-1,d0
+        beq.s   h_io_return
+        lea     h_active(pc),a3
+        cmpi.l  #-5,d0
+        bne.s   h_end
+        st      h_growing-h_active(a3)
+h_io_return        tst.l d0
+        rts
+h_end              bsr h_reset
+        bra.s   h_io_return
+h_reset_native     bsr h_reset
+h_native           movea.l h_original(pc),a4
+        lea     -$18(a4),a3
+        movea.l 4(a4),a4
+        jmp     (a4)
+
+; End a logical input session and release its draft. Keep the registers
+; returned by the ROM, including its status on EOF and other errors.
+h_reset            clr.b (a3)
+        clr.b   h_growing-h_active(a3)
+        clr.l   h_replay-h_active(a3)
+        move.w  h_count-h_active(a3),h_current-h_active(a3)
+        tst.l   h_draft-h_active(a3)
+        beq.s   h_reset_done
+        movem.l d0-d3/a0-a3,-(a7)
+        movea.l h_draft-h_active(a3),a0
+        clr.l   h_draft-h_active(a3)
+        movea.w h_release,a3
+        jsr     (a3)
+        movem.l (a7)+,d0-d3/a0-a3
+h_reset_done       rts
+
+; Installed over the editor's IO.QOUT call. Generate ordinary native
+; editing keys for recall so screen wrapping and cursor motion stay in ROM.
+h_key              move.l h_replay(pc),d0
+        beq.s   h_read_key
+        movem.l d2-d7/a0-a6,-(a7)
+        lea     h_active(pc),a3
+        bsr     h_next_key
+        movem.l (a7)+,d2-d7/a0-a6
+        tst.l   d0
+        bpl.s   h_key_out
+h_read_key         movea.l h_profile(pc),a3
+        movea.w hp_qout(a3),a3
+        jsr     (a3)
+        tst.l   d0
+        bne.s   h_key_done
+        cmpi.b  #10,d1
+        beq.s   h_enter_key
+        cmpi.b  #$fe,d1            ; Minerva's Shift+Enter
+        bne.s   h_check_arrows
+        movea.l h_profile(pc),a3
+        cmpi.w  #h_min_caller,hp_stack(a3)
+        beq.s   h_enter_key
+h_check_arrows     cmpi.b #$d0,d1
+        beq.s   h_arrow
+        cmpi.b  #$d8,d1
+        bne.s   h_key_ok
+h_arrow            movem.l d2-d7/a0-a6,-(a7)
+        bsr.s   h_line_cursor
+        bsr     h_navigate
+        bsr     h_next_key
+        movem.l (a7)+,d2-d7/a0-a6
+        tst.l   d0
+        bpl.s   h_key_out
+        moveq   #0,d0              ; native editor ignores a zero byte
+h_key_out          move.b d0,d1
+h_key_ok           moveq #0,d0
+h_key_done         rts
+h_enter_key        movem.l d1-d7/a0-a6,-(a7)
+        bsr.s   h_line_cursor
+        bsr     h_store
+        movem.l (a7)+,d1-d7/a0-a6
+        bra.s   h_key_ok
+
+; Minerva passes the start of the buffer in A4. The JS editors pass the
+; cursor address. Normalize A4 for history while leaving native state intact.
+h_line_cursor      movea.l h_profile(pc),a3
+        cmpi.w  #h_min_caller,hp_stack(a3)
+        bne.s   h_cursor_done
+        adda.w  d6,a4
+h_cursor_done      lea h_active(pc),a3
+        rts
+
+; D4.W holds native length, D6.W the cursor, A4 the buffer at the cursor.
+h_store            move.w d4,d2
+        beq.s   h_store_done
+        movea.l a4,a1
+        suba.w  d6,a1
+        movea.l a1,a2
+h_nonblank         cmpi.b #' ',(a2)+
+        bne.s   h_compare_last
+        subq.w  #1,d2
+        bne.s   h_nonblank
+h_store_done       rts
+
+h_compare_last     move.w h_count-h_active(a3),d0
+        beq.s   h_insert_slot
+        subq.w  #1,d0
+        bsr     h_slot
+        movea.l (a2),a2
+        cmp.w   h_len(a2),d4
+        bne.s   h_add_entry
+        lea     h_data(a2),a2
+        move.w  d4,d2
+h_compare_byte     cmpm.b (a1)+,(a2)+
+        bne.s   h_add_entry
+        subq.w  #1,d2
+        bne.s   h_compare_byte
+        rts
+h_add_entry        move.w h_count-h_active(a3),d0
+h_insert_slot      bsr h_slot
+        move.l  a2,-(a7)           ; slot to publish after allocation
+        bsr     h_copy_line
+        movea.l (a7)+,a2
+        tst.l   d0
+        bne.s   h_store_done
+        move.w  d4,h_pos(a0)       ; recalls put cursor at the end
+        move.l  (a2),d0
+        move.l  a0,(a2)
+        cmpi.w  #h_depth,h_count-h_active(a3)
+        beq.s   h_evict
+        addq.w  #1,h_count-h_active(a3)
+        rts
+h_evict            addq.w #1,h_first-h_active(a3)
+        cmpi.w  #h_depth,h_first-h_active(a3)
+        bcs.s   h_free_old
+        clr.w   h_first-h_active(a3)
+h_free_old         movea.l d0,a0
+        movea.w h_release,a3
+        jmp     (a3)
+
+; D0.W is the logical index. Return address of its pointer in A2.
+h_slot             add.w h_first-h_active(a3),d0
+        cmpi.w  #h_depth,d0
+        bcs.s   h_slot_index
+        subi.w  #h_depth,d0
+h_slot_index       lsl.w #2,d0
+        lea     h_slots-h_active(a3),a2
+        adda.w  d0,a2
+        rts
+
+; Allocate exactly one line plus the QDOS heap header and our two words.
+; The supervisor common-heap vector can borrow slave blocks and leaves
+; the caller's SuperBASIC buffer in place.
+h_copy_line        movem.l d4/d6/a3-a4,-(a7)
+        moveq   #0,d1
+        move.w  d4,d1
+        addi.l  #h_data,d1
+        movea.w h_alloc,a2
+        jsr     (a2)
+        movem.l (a7)+,d4/d6/a3-a4
+        tst.l   d0
+        bne.s   h_copy_done
+        move.w  d4,h_len(a0)
+        move.w  d6,h_pos(a0)
+        move.w  d4,d2
+        beq.s   h_copy_done
+        movea.l a4,a1
+        suba.w  d6,a1
+        lea     h_data(a0),a2
+        subq.w  #1,d2
+h_copy_text        move.b (a1)+,(a2)+
+        dbra    d2,h_copy_text
+h_copy_done        rts
+
+h_navigate         move.w h_current-h_active(a3),d5
+        cmpi.b  #$d0,d1
+        bne.s   h_down
+        tst.w   d5
+        beq.s   h_nav_done
+        cmp.w   h_count-h_active(a3),d5
+        bne.s   h_up
+        move.w  d5,-(a7)
+        bsr     h_copy_line
+        move.w  (a7)+,d5
+        tst.l   d0
+        bne.s   h_nav_done
+        move.l  h_draft-h_active(a3),d0
+        move.l  a0,h_draft-h_active(a3)
+        tst.l   d0
+        beq.s   h_up
+        movem.l d4-d6/a3-a4,-(a7)
+        bsr     h_free_old
+        movem.l (a7)+,d4-d6/a3-a4
+h_up               subq.w #1,d5
+        bra.s   h_choose
+h_down             cmp.w h_count-h_active(a3),d5
+        bcc.s   h_nav_done
+        addq.w  #1,d5
+h_choose           move.w d5,h_current-h_active(a3)
+        cmp.w   h_count-h_active(a3),d5
+        beq.s   h_choose_draft
+        move.w  d5,d0
+        bsr     h_slot
+        movea.l (a2),a2
+        bra.s   h_prepare
+h_choose_draft     movea.l h_draft-h_active(a3),a2
+h_prepare          move.l a2,h_replay-h_active(a3)
+        move.w  d4,d0
+        sub.w   d6,d0
+        move.w  d0,h_right-h_active(a3)
+        move.w  d4,h_delete-h_active(a3)
+        clr.w   h_insert-h_active(a3)
+        move.w  h_len(a2),d0
+        sub.w   h_pos(a2),d0
+        move.w  d0,h_left-h_active(a3)
+h_nav_done         rts
+
+h_next_key         move.l h_replay-h_active(a3),d0
+        beq.s   h_no_key
+        tst.w   h_right-h_active(a3)
+        beq.s   h_next_delete
+        subq.w  #1,h_right-h_active(a3)
+        moveq   #$48,d0
+        bset    #7,d0              ; right ($c8)
+        rts
+h_next_delete      tst.w h_delete-h_active(a3)
+        beq.s   h_next_insert
+        subq.w  #1,h_delete-h_active(a3)
+        moveq   #$42,d0
+        bset    #7,d0              ; Ctrl-left ($c2)
+        rts
+h_next_insert      movea.l d0,a2
+        move.w  h_insert-h_active(a3),d2
+        cmp.w   h_len(a2),d2
+        bcc.s   h_next_left
+        addq.w  #1,h_insert-h_active(a3)
+        moveq   #0,d0
+        move.b  h_data(a2,d2.w),d0
+        rts
+h_next_left        tst.w h_left-h_active(a3)
+        beq.s   h_replay_end
+        subq.w  #1,h_left-h_active(a3)
+        moveq   #$40,d0
+        bset    #7,d0              ; left ($c0)
+        rts
+h_replay_end       clr.l h_replay-h_active(a3)
+h_no_key           moveq #-1,d0
+        rts
+
+; Displacement-word offsets in the copied editors. Each profile supplies
+; the original external addresses. A zero target selects our key routine.
+h_js_fixups        dc.w $0ec2-h_js_editor,$0ec8-h_js_editor,$0ed4-h_js_editor
+        dc.w    $0efe-h_js_editor,$0f4e-h_js_editor,$0f52-h_js_editor
+        dc.w    $0f74-h_js_editor,$0f78-h_js_editor,$0f8c-h_js_editor
+        dc.w    $0f9c-h_js_editor,$1010-h_js_editor,$101e-h_js_editor
+        dc.w    $1042-h_js_editor,$1048-h_js_editor,$105a-h_js_editor
+        dc.w    $1060-h_js_editor,$10b4-h_js_editor,$10ca-h_js_editor
+h_js_fix_end
+h_js_fix_count equ (h_js_fix_end-h_js_fixups)/2
+
+h_min_fixups       dc.w $6724-h_min_editor,$6728-h_min_editor
+        dc.w    $673a-h_min_editor,$6756-h_min_editor,$677a-h_min_editor
+        dc.w    $679e-h_min_editor,$67b0-h_min_editor,$6836-h_min_editor
+        dc.w    $695a-h_min_editor,$69b0-h_min_editor
+h_min_fix_end
+h_min_fix_count equ (h_min_fix_end-h_min_fixups)/2
+
+; Original CON I/O, editor copy start, size and entry offset, IO.QOUT,
+; line-reader trap return, prompt caller, dispatcher and retry returns,
+; caller's USP offset, editor checksum, and the relocation table.
+h_js               dc.w $e76,h_js_editor,$1104-h_js_editor,0,$385e
+        dc.w    $79ea,$4c32,$33d8,$3504,4
+        dc.l    $7527eee9
+        dc.w    h_js_fixups-h_js,h_js_fix_count
+        dc.w    $380a,$385e,$385e,$1992,$1ba2,$1bf8,$1ba2,$1bf2,0
+        dc.w    $1ba2,$1b94,$1b86,$1c48,$1bf8,$1c3e,$1c56,$1c32,$1bf8
+h_jsu              dc.w $ea8,$eb2,$1104-h_js_editor,0,$38a8
+        dc.w    $7a48,$4c7c,$3422,$354e,4
+        dc.l    $a127eec7
+        dc.w    h_js_fixups-h_jsu,h_js_fix_count
+        dc.w    $3854,$38a8,$38a8,$19c4,$1bd4,$1c2a,$1bd4,$1c24,0
+        dc.w    $1bd4,$1bc6,$1bb8,$1c7a,$1c2a,$1c70,$1c88,$1c64,$1c2a
+h_minerva          dc.w h_min_io,h_min_editor,$6a42-h_min_editor,h_min_entry,$be8
+        dc.w    $1e48,$8530,$ec2,$c80,h_min_caller
+        dc.l    $a14a2cc9
+        dc.w    h_min_fixups-h_minerva,h_min_fix_count
+        dc.w    $6eae,$b94,$6ba8,0,$6dba,$6ea8,$6d84,$6d7a,$6ee2,$6edc

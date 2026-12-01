@@ -1,4 +1,4 @@
-# QLbits 1.2.0
+# QLbits 1.4.1
 
 A resident Motorola 68000 SuperBASIC toolkit for the Sinclair QL. Load the raw
 binary once per boot. `CAT`, `LS`, and `CP` run synchronously and can be called
@@ -16,7 +16,7 @@ On stock QDOS, use the byte count of the binary you are loading. Use the same
 device where you copied the binary, such as `mdv1_` on an unexpanded QL.
 
 ```basic
-a = RESPR(5022)
+a = RESPR(6934)
 LBYTES mdv1_qlbits_rext,a
 CALL a
 ```
@@ -50,6 +50,24 @@ accepts a device, a directory, or a filename prefix. It sorts by name
 (`-n`), size (`-s`), or date (`-t`), with `-r` for reverse order.
 Use `-1` for names only, `-C` for columns, or `-C3` for wide columns.
 With no path, `LS` uses `DATA_USE` when set and `MDV1_` on stock QDOS.
+
+## Command history
+
+QLbits adds Up and Down command recall to the SuperBASIC prompt on these ROMs:
+
+- Sinclair QDOS JS
+- Sinclair QDOS JSU
+- Minerva 1.98a1 (English and German)
+
+The feature requires the ROM's original console driver on channel #0.
+Look for `Command history enabled` at startup. On SMSQ/E, use SBASIC's
+built-in command history.
+
+QLbits keeps up to 20 nonblank commands in RAM and stores consecutive
+identical commands once. Up stops at the oldest command. Down past the
+newest command restores your draft and its cursor position. You can edit
+a recalled command before pressing Enter. `EDIT`, `AUTO`, program
+`INPUT`, and syntax-error correction retain their usual behavior.
 
 ## Copy files with CP
 

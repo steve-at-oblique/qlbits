@@ -37,6 +37,8 @@ ls_prefix_buf  equ ls_block_head+26       ; up to 36 prefix characters
 ls_dir_len     equ ls_block_head+62       ; parent prefix length, excluding device
 ls_search_buf  equ ls_block_head-ls_search_len
 ls_search_ptr  equ ls_search_buf-4
+ls_dir_ptr     equ ls_line_len       ; resolved directory path
+ls_probe_path  equ ls_dir_ptr+4     ; length word plus up to 64 path bytes
 
 ; Packed entries are word-aligned. Each block starts with a link to
 ; the previous block. Entries link independently in sorted order.
@@ -77,6 +79,7 @@ ls_run
         bsr     ls_select_path
         tst.l   d0
         bne     ls_return
+        move.l  a0,ls_dir_ptr(a3)
         moveq   #4,d3
         bsr     ls_open_channel
         tst.l   d0
@@ -111,13 +114,16 @@ ls_check_record       cmpi.w  #ls_hdr_len,d1
         beq.s   ls_next_entry          ; unused slot
         cmpi.w  #ls_max_name,d6
         bhi.s   ls_bad_record
-        cmpi.l  #ls_hdr_len,(a6)
-        bcs.s   ls_bad_record
-
         bsr     ls_match_prefix       ; skip entries not matching prefix_buf
         bne.s   ls_next_entry
+        cmpi.l  #ls_hdr_len,(a6)
+        bcc.s   ls_collect_entry
+        cmpi.b  #-1,ls_hdr_type(a6)   ; directory entries display zero bytes
+        beq.s   ls_collect_entry
+        bsr     ls_read_file_size
+        bne.s   ls_bad_record
 
-        bsr     ls_collect
+ls_collect_entry      bsr ls_collect
         tst.l   d0
         beq.s   ls_next_entry
         bra.s   ls_close_directory
@@ -219,6 +225,69 @@ ls_column_end         bsr     ls_end_line
 ls_open_channel       moveq   #-1,d1
         moveq   #ls_ql_io_open,d0
         trap    #2
+        rts
+
+; Some host-backed drivers can report a total shorter than the directory
+; header. Read the file's payload length directly, leaving its name and
+; date from the directory record intact. A genuine I/O error still fails.
+ls_read_file_size     movea.l ls_dir_ptr(a3),a0
+        move.w  (a0),d5
+        cmpi.w  #5,d5
+        bcs.s   ls_size_error
+        move.w  d5,d2
+        subq.w  #5,d2
+        beq.s   ls_build_probe_path
+        cmp.w   d6,d2
+        bcc.s   ls_build_probe_path
+        lea     7(a0),a0
+        lea     ls_hdr_name(a6),a2
+        bsr     ls_match_bytes       ; drivers can include the parent in the name
+        bne.s   ls_build_probe_path
+        moveq   #5,d5
+ls_build_probe_path   move.w d5,d0
+        add.w   d6,d0
+        cmpi.w  #ls_search_len-2,d0
+        bhi.s   ls_size_error
+        lea     ls_probe_path(a3),a2
+        move.w  d0,(a2)+
+        movea.l ls_dir_ptr(a3),a0
+        addq.l  #2,a0
+        subq.w  #1,d5
+ls_probe_parent       move.b (a0)+,(a2)+
+        dbra    d5,ls_probe_parent
+        lea     ls_hdr_name(a6),a0
+        move.w  d6,d0
+        subq.w  #1,d0
+ls_probe_leaf         move.b (a0)+,(a2)+
+        dbra    d0,ls_probe_leaf
+        lea     ls_probe_path(a3),a0
+        moveq   #1,d3                 ; shared input
+        bsr     ls_open_channel
+        tst.l   d0
+        bne.s   ls_size_error
+
+        movea.l a6,a1
+        moveq   #0,d1
+        moveq   #4,d2
+        moveq   #-1,d3
+        moveq   #$47,d0               ; IOF.RHDR returns payload bytes
+        trap    #3
+        tst.l   d0
+        bne.s   ls_size_close
+        cmpi.w  #4,d1
+        bne.s   ls_size_invalid
+        tst.l   (a6)
+        bmi.s   ls_size_invalid
+        addi.l  #ls_hdr_len,(a6)
+        bra.s   ls_size_close
+ls_size_invalid       moveq #ls_ql_err_fe,d0
+ls_size_close         move.l d0,-(a7)
+        moveq   #ls_ql_io_close,d0
+        trap    #2
+        move.l  (a7)+,d1
+        beq.s   ls_size_return
+ls_size_error         moveq #ls_ql_err_fe,d0
+ls_size_return        tst.l d0
         rts
 
 ls_print_header       movea.l ls_search_ptr(a3),a1

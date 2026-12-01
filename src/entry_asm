@@ -33,15 +33,23 @@ init               lea     proc_tab(pc),a1
         bsr     basic_channel
         tst.l   d0
         bne.s   init_done
+        bsr     history_init
         lea     install_banner(pc),a1
         moveq   #install_end-install_banner,d2
+        bsr     write_output
+        move.l  h_editor(pc),d0
+        beq.s   init_done
+        lea     history_banner(pc),a1
+        moveq   #history_banner_end-history_banner,d2
         bsr     write_output
 init_done          movem.l (a7)+,d0-d3/a0-a1/a4
         rts
 
-install_banner     dc.b    'QLbits 1.2.0 installed: CAT, LS, CP',10
+install_banner     dc.b    'QLbits 1.4.1 installed: CAT, LS, CP',10
         dc.b    'Copyright 2026 Steve Jennen, BSD 2-Clause',10
 install_end
+history_banner     dc.b    'Command history enabled',10
+history_banner_end
 
 proc_tab           dc.w    3
 cat_slot           dc.w    cat_cmd-cat_slot
