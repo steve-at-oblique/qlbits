@@ -45,7 +45,7 @@ init               lea     proc_tab(pc),a1
 init_done          movem.l (a7)+,d0-d3/a0-a1/a4
         rts
 
-install_banner     dc.b    'QLbits 1.4.1 installed: CAT, LS, CP',10
+install_banner     dc.b    'QLbits 1.4.2 installed: CAT, LS, CP',10
         dc.b    'Copyright 2026 Steve Jennen, BSD 2-Clause',10
 install_end
 history_banner     dc.b    'Command history enabled',10
@@ -1649,24 +1649,16 @@ cp_base_path
         lea     cp_dir(a3),a0
         moveq   #4,d3              ; directory stream
         bsr     cp_open
-        bne     cp_base_done       ; device without a readable directory
+        bne     cp_base_probe      ; some devices reject a bare root listing
         movea.l a0,a5
         move.w  d4,d5
 cp_base_read
-        movea.l a5,a0
-        lea     cp_buffer(a3),a1
-        moveq   #0,d1
-        moveq   #64,d2
-        moveq   #3,d0
-        bsr     cp_io
+        bsr     cp_read_record
         beq.s   cp_base_record
         cmpi.l  #-10,d0
-        bne.s   cp_base_exact
-        tst.w   d1
-        beq.s   cp_base_close
+        bne.s   cp_base_read_error
+        bra.s   cp_base_close
 cp_base_record
-        cmpi.w  #64,d1
-        bne.s   cp_base_exact
         tst.l   cp_buffer(a3)
         beq.s   cp_base_read
         move.w  cp_buffer+14(a3),d1
@@ -1676,7 +1668,7 @@ cp_base_record
         lea     cp_buffer+16(a3),a1
         lea     cp_src+2(a3,d6.w),a0
         move.w  d6,d3
-        bsr.s   cp_match_name
+        bsr     cp_match_name
         beq.s   cp_base_match
         cmp.w   d4,d6
         beq.s   cp_base_read
@@ -1685,7 +1677,7 @@ cp_base_record
         lea     cp_src+2(a3,d4.w),a0
         move.w  cp_buffer+14(a3),d1
         move.w  d4,d3
-        bsr.s   cp_match_name
+        bsr     cp_match_name
         bne.s   cp_base_read
 cp_base_match
         cmp.w   cp_src(a3),d3
@@ -1708,13 +1700,115 @@ cp_base_close
         movea.l a5,a0
         bsr     cp_close
         cmp.w   d4,d5
-        beq.s   cp_base_done
+        beq     cp_base_done
         move.w  d5,d4
         bra     cp_base_dir
+cp_base_read_error
+        moveq   #0,d0
+        movea.l a5,a0
+        bsr     cp_close
+cp_base_probe
+        ; A parent can be accessible even if its directory stream's
+        ; parent cannot be listed. Probe exact prefixes as shared files
+        ; and advance only when the driver reports a directory header.
+        move.w  cp_src(a3),d5
+        subq.w  #1,d5
+cp_probe_next
+        subq.w  #1,d5
+        cmp.w   d4,d5
+        bls.s   cp_base_done
+        cmpi.b  #'_',cp_src+2(a3,d5.w)
+        bne.s   cp_probe_next
+        lea     cp_dir+2(a3),a1
+        lea     cp_src+2(a3),a0
+        move.w  d5,cp_dir(a3)
+        move.w  d5,d1
+        subq.w  #1,d1
+cp_probe_path
+        move.b  (a0)+,(a1)+
+        dbra    d1,cp_probe_path
+        lea     cp_dir(a3),a0
+        moveq   #1,d3
+        bsr     cp_open
+        bne.s   cp_probe_next
+        movea.l a0,a5
+        lea     cp_buffer(a3),a1
+        moveq   #0,d1
+        moveq   #14,d2
+        moveq   #$47,d0
+        bsr     cp_io
+        bne.s   cp_probe_close
+        cmpi.w  #14,d1
+        bcs.s   cp_probe_close
+        cmpi.b  #-1,cp_buffer+5(a3)
+        bne.s   cp_probe_close
+        ; A flat file can share the directory's prefix. Confirm that
+        ; the candidate directory actually lists the requested child.
+cp_probe_read
+        bsr     cp_read_record
+        bne.s   cp_probe_close
+        move.w  cp_buffer+14(a3),d1
+        beq.s   cp_probe_read
+        cmpi.w  #36,d1
+        bhi.s   cp_probe_read
+        move.w  d6,d3
+        bsr.s   cp_probe_match
+        beq.s   cp_probe_found
+        move.w  d5,d3
+        addq.w  #1,d3
+        bsr.s   cp_probe_match
+        bne.s   cp_probe_read
+cp_probe_found
+        move.w  d5,d4
+        addq.w  #1,d4
+cp_probe_close
+        movea.l a5,a0
+        bsr     cp_close
+        cmp.w   d4,d5
+        bcc.s   cp_probe_next
 cp_base_done
         lea     cp_src+2(a3,d4.w),a0
         move.w  cp_src(a3),d1
         sub.w   d4,d1
+        rts
+
+cp_probe_match
+        move.w  cp_buffer+14(a3),d1
+        move.w  d3,d0
+        add.w   d1,d0
+        cmp.w   cp_src(a3),d0
+        bne.s   cp_probe_return
+        tst.l   cp_buffer(a3)
+        beq.s   cp_probe_miss
+        lea     cp_buffer+16(a3),a1
+        lea     cp_src+2(a3,d3.w),a0
+        bra.s   cp_match_name
+cp_probe_miss
+        moveq   #-1,d0
+cp_probe_return
+        rts
+
+cp_read_record
+        movea.l a5,a0
+        lea     cp_buffer(a3),a1
+        moveq   #0,d1
+        moveq   #64,d2
+        moveq   #3,d0
+        bsr     cp_io
+        beq.s   cp_record_count
+        cmpi.l  #-10,d0
+        bne.s   cp_record_status
+        tst.w   d1
+        beq.s   cp_record_status
+cp_record_count
+        cmpi.w  #64,d1
+        beq.s   cp_record_ok
+        moveq   #-13,d0
+        bra.s   cp_record_status
+cp_record_ok
+        moveq   #0,d0
+cp_record_status
+        tst.l   d0
         rts
 
 ; Compare a directory record against the source at offset D3.

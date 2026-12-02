@@ -45,7 +45,7 @@ init               lea     proc_tab(pc),a1
 init_done          movem.l (a7)+,d0-d3/a0-a1/a4
         rts
 
-install_banner     dc.b    'QLbits 1.4.1 installed: CAT, LS, CP',10
+install_banner     dc.b    'QLbits 1.4.2 installed: CAT, LS, CP',10
         dc.b    'Copyright 2026 Steve Jennen, BSD 2-Clause',10
 install_end
 history_banner     dc.b    'Command history enabled',10

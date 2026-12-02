@@ -1,4 +1,4 @@
-# QLbits 1.4.1
+# QLbits 1.4.2
 
 A resident Motorola 68000 SuperBASIC toolkit for the Sinclair QL. Load the raw
 binary once per boot. `CAT`, `LS`, and `CP` run synchronously and can be called
@@ -16,7 +16,7 @@ On stock QDOS, use the byte count of the binary you are loading. Use the same
 device where you copied the binary, such as `mdv1_` on an unexpanded QL.
 
 ```basic
-a = RESPR(6934)
+a = RESPR(7134)
 LBYTES mdv1_qlbits_rext,a
 CALL a
 ```
