@@ -9,6 +9,9 @@ qlbits_rext_asm: src/entry_asm src/cat_asm src/ls_asm src/cp_asm src/history_asm
 
 PYTHON ?= python3
 
-.PHONY: test
+.PHONY: test test-cp
 test: qlbits_rext
 	$(PYTHON) tests/smoke.py
+
+test-cp: qlbits_rext
+	$(PYTHON) tests/cp_matrix.py

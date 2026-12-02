@@ -1,0 +1,65 @@
+100 REMark QLbits CP regression for SMSQ/E, WIN1 and SNL1-8
+110 REMark Load QLbits before running. Leave channel #7 free.
+120 REMark Change snl8_ below to select another writable SNL drive.
+130 REMark Change the short prefix for each run. Test files are left in place.
+140 win$="win1_": snl$="snl8_": tag$="cpt01"
+150 PRINT "CP regression on ";win$;" and ";snl$
+160 total=0
+170 Prep win$, "w"
+180 Prep snl$, "s"
+190 CheckDirection snl$, win$, "s"
+200 CheckDirection win$, snl$, "w"
+210 PRINT "PASS ";total;" CP cases"
+220 STOP
+300 DEFine PROCedure Prep(dev$, side$)
+310   LOCal root$, inner$
+320   REMark Reserve the prefix first. OPEN_NEW refuses an existing file.
+330   OPEN_NEW #7,dev$ & tag$ & "reserve"
+340   CLOSE #7
+350   root$=dev$ & tag$
+360   MAKE_DIR root$
+370   inner$=root$ & "_inner_dir"
+380   MAKE_DIR inner$
+390   Fixture dev$ & side$ & "__" & tag$ & "_root_file",side$ & " root"
+400   Fixture inner$ & "_" & side$ & "__" & tag$ & "_nest",side$ & " nested"
+410 END DEFine
+500 DEFine PROCedure CheckDirection(src$, dst$, side$)
+510   LOCal root$, parent$, leaf$
+520   root$=side$ & "__" & tag$ & "_root_file"
+530   parent$=tag$ & "_inner_dir_"
+540   leaf$=side$ & "__" & tag$ & "_nest"
+550   CheckCopy src$ & root$,dst$,dst$ & root$,side$ & " root"
+560   CheckCopy src$ & root$,dst$ & tag$ & "_root_" & side$,dst$ & tag$ & "_root_" & side$,side$ & " root"
+570   CheckCopy src$ & parent$ & leaf$,dst$,dst$ & leaf$,side$ & " nested"
+580   CheckCopy src$ & parent$ & leaf$,dst$ & tag$ & "_",dst$ & tag$ & "_" & leaf$,side$ & " nested"
+590   CheckCopy src$ & parent$ & leaf$,dst$ & tag$ & "_new_" & side$,dst$ & tag$ & "_new_" & side$,side$ & " nested"
+600 END DEFine
+700 DEFine PROCedure Fixture(name$, seed$)
+710   LOCal i
+720   OPEN_NEW #7,name$
+730   FOR i=1 TO 40
+740     PRINT #7;seed$;" / ";i
+750   END FOR i
+760   CLOSE #7
+770 END DEFine
+800 DEFine PROCedure CheckCopy(src$, arg$, wanted$, seed$)
+810   LOCal i, line$, expected$
+820   PRINT "CP ";src$;",";arg$
+830   PRINT "  expecting ";wanted$
+840   CP src$,arg$
+850   OPEN_IN #7,wanted$
+860   FOR i=1 TO 40
+870     IF EOF(#7) THEN Fail "unexpected end of file",wanted$
+880     INPUT #7;line$
+890     expected$=seed$ & " / " & i
+900     IF line$<>expected$ THEN Fail "wrong contents",wanted$
+910   END FOR i
+920   IF NOT EOF(#7) THEN Fail "unexpected trailing data",wanted$
+930   CLOSE #7
+940   total=total+1
+950 END DEFine
+1000 DEFine PROCedure Fail(reason$, name$)
+1010   CLOSE #7
+1020   PRINT "FAIL ";reason$;" in ";name$
+1030   STOP
+1040 END DEFine

@@ -3,3 +3,5 @@ __pycache__/
 PROGRESS.md
 /tests/*
 !/tests/smoke.py
+!/tests/cp_matrix.py
+!/tests/cp_qimsi_bas
