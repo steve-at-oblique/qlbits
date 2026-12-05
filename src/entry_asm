@@ -14,6 +14,11 @@ ql_err_bp   equ -15
 ql_err_ch   equ -6
 cmd_max     equ 255
 path_max    equ 64
+kind_cat    equ 0
+kind_ls     equ 1
+kind_cp     equ 2
+kind_rn     equ 3
+kind_rm     equ 4
 
 ; Private heap block for argument text and the larger engine's scratch frame.
 arg_cur     equ 0
@@ -45,30 +50,47 @@ init               lea     proc_tab(pc),a1
 init_done          movem.l (a7)+,d0-d3/a0-a1/a4
         rts
 
-install_banner     dc.b    'QLbits 1.4.2 installed: CAT, LS, CP',10
+install_banner     dc.b    'QLbits 1.4.2 installed: CAT, LS, CP, RN, RM',10
         dc.b    'Copyright 2026 Steve Jennen, BSD 2-Clause',10
 install_end
 history_banner     dc.b    'Command history enabled',10
 history_banner_end
 
-proc_tab           dc.w    3
+proc_tab           dc.w    5
 cat_slot           dc.w    cat_cmd-cat_slot
         dc.b    3,'CAT'
 ls_slot            dc.w    ls_cmd-ls_slot
         dc.b    2,'LS',0
 cp_slot            dc.w    cp_cmd-cp_slot
         dc.b    2,'CP',0
+rn_slot            dc.w    rn_cmd-rn_slot
+        dc.b    2,'RN',0
+rm_slot            dc.w    rm_cmd-rm_slot
+        dc.b    2,'RM',0
         dc.w    0,0,0
 
-cat_cmd          moveq   #0,d7
+cat_cmd          moveq   #kind_cat,d7
         bra.s   command
-ls_cmd           moveq   #1,d7
+ls_cmd           moveq   #kind_ls,d7
         bra.s   command
-cp_cmd           moveq   #2,d7
+cp_cmd           moveq   #kind_cp,d7
+        bra.s   command
+rn_cmd           moveq   #kind_rn,d7
+        bra.s   command
+rm_cmd           moveq   #kind_rm,d7
 command            move.l  a5,d0
         sub.l   a3,d0
         cmpi.l  #16*8,d0
         bhi     bad_param
+        cmpi.w  #kind_rn,d7
+        bcs.s   command_alloc
+        beq.s   command_pair
+        cmpi.l  #8,d0
+        bne     bad_param
+        bra.s   command_alloc
+command_pair       cmpi.l  #16,d0
+        bne     bad_param
+command_alloc
         movem.l d1-d7/a0-a5,-(a7)
         move.l  #work_len,d1
         moveq   #-1,d2
@@ -122,7 +144,8 @@ bare_name          moveq   #0,d0
 path_arg           tst.w   d6
         beq     argument_error
         moveq   #0,d2              ; unquoted option or channel text
-        cmpi.w  #2,run_kind(a4)
+        cmpi.w  #kind_cp,run_kind(a4)
+        bhi.s   quote_path
         bne.s   arg_prefix
         move.l  arg_end(a4),d0
         sub.l   arg_cur(a4),d0
@@ -136,6 +159,7 @@ arg_prefix
         beq.s   arg_room
         cmpi.b  #'#',d0
         beq.s   arg_room
+quote_path
         cmpi.w  #path_max,d6
         bhi     argument_error
         moveq   #34,d2             ; quote a directory that may contain spaces
@@ -168,7 +192,7 @@ path_copy          move.b  0(a6,a1.l),d0
         dbra    d1,path_copy
         tst.b   d2
         beq.s   arg_save
-        cmpi.w  #1,run_kind(a4)
+        cmpi.w  #kind_ls,run_kind(a4)
         bne.s   quote_end
         cmpi.w  #4,d6               ; normalize a bare device such as WIN1
         bne.s   quote_end
@@ -209,17 +233,16 @@ run_command        movem.l a4/a6,-(a7)
         movea.l a6,a2
         lea     cmd_len(a4),a1
         lea     engine_area(a4),a0
-        tst.w   run_kind(a4)
-        bne.s   run_ls
-        bsr     cat_run
-        bra.s   engine_done
-run_ls             cmpi.w  #2,run_kind(a4)
-        beq.s   run_cp
-        bsr     ls_run
-        bra.s   engine_done
-run_cp             bsr     cp_run
+        lea     engine_table(pc),a3
+        move.w  run_kind(a4),d0
+        add.w   d0,d0
+        move.w  0(a3,d0.w),d0
+        jsr     0(a3,d0.w)
 engine_done        movem.l (a7)+,a4/a6
         bra.s   release_work
+
+engine_table       dc.w    cat_run-engine_table,ls_run-engine_table
+        dc.w    cp_run-engine_table,rn_run-engine_table,rm_run-engine_table
 
 argument_error     moveq   #ql_err_bp,d0
 release_work       move.l  d0,-(a7)

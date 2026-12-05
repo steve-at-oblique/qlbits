@@ -1,8 +1,9 @@
 # QLbits 1.4.2
 
 A resident Motorola 68000 SuperBASIC toolkit for the Sinclair QL. Load the raw
-binary once per boot. `CAT`, `LS`, and `CP` run synchronously and can be called
-directly from BASIC. The only file needed at startup is `qlbits_rext`.
+binary once per boot. `CAT`, `LS`, `CP`, `RN`, and `RM` run synchronously and
+can be called directly from BASIC. The only file needed at startup is
+`qlbits_rext`.
 
 ## Load and try it
 
@@ -16,7 +17,7 @@ On stock QDOS, use the byte count of the binary you are loading. Use the same
 device where you copied the binary, such as `mdv1_` on an unexpanded QL.
 
 ```basic
-a = RESPR(7134)
+a = RESPR(7448)
 LBYTES mdv1_qlbits_rext,a
 CALL a
 ```
@@ -100,3 +101,18 @@ the original remains under a `bp000`–`bp009` name on that device. On
 drivers without rename, including stock microdrive hardware, CP has to write
 the final copy in place after staging it. A failure during that final write
 can lose the old destination.
+
+## Rename and delete files
+
+```basic
+RN win1_file1,win1_file2
+RM win1_fubar
+```
+
+`RN` renames a file on the same drive. The drive must support native rename.
+Bare names use `DATA_USE` when set, so `RN file1,file2` works after
+`DATA_USE win1_`. Quote paths that contain spaces.
+
+`RM` returns silently after deleting the file. If the file is missing, it
+prints `win1_missing_file: not found` on BASIC channel #0 and returns to BASIC.
+Other file errors still come back as BASIC errors.

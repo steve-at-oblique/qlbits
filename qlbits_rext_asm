@@ -14,6 +14,11 @@ ql_err_bp   equ -15
 ql_err_ch   equ -6
 cmd_max     equ 255
 path_max    equ 64
+kind_cat    equ 0
+kind_ls     equ 1
+kind_cp     equ 2
+kind_rn     equ 3
+kind_rm     equ 4
 
 ; Private heap block for argument text and the larger engine's scratch frame.
 arg_cur     equ 0
@@ -45,30 +50,47 @@ init               lea     proc_tab(pc),a1
 init_done          movem.l (a7)+,d0-d3/a0-a1/a4
         rts
 
-install_banner     dc.b    'QLbits 1.4.2 installed: CAT, LS, CP',10
+install_banner     dc.b    'QLbits 1.4.2 installed: CAT, LS, CP, RN, RM',10
         dc.b    'Copyright 2026 Steve Jennen, BSD 2-Clause',10
 install_end
 history_banner     dc.b    'Command history enabled',10
 history_banner_end
 
-proc_tab           dc.w    3
+proc_tab           dc.w    5
 cat_slot           dc.w    cat_cmd-cat_slot
         dc.b    3,'CAT'
 ls_slot            dc.w    ls_cmd-ls_slot
         dc.b    2,'LS',0
 cp_slot            dc.w    cp_cmd-cp_slot
         dc.b    2,'CP',0
+rn_slot            dc.w    rn_cmd-rn_slot
+        dc.b    2,'RN',0
+rm_slot            dc.w    rm_cmd-rm_slot
+        dc.b    2,'RM',0
         dc.w    0,0,0
 
-cat_cmd          moveq   #0,d7
+cat_cmd          moveq   #kind_cat,d7
         bra.s   command
-ls_cmd           moveq   #1,d7
+ls_cmd           moveq   #kind_ls,d7
         bra.s   command
-cp_cmd           moveq   #2,d7
+cp_cmd           moveq   #kind_cp,d7
+        bra.s   command
+rn_cmd           moveq   #kind_rn,d7
+        bra.s   command
+rm_cmd           moveq   #kind_rm,d7
 command            move.l  a5,d0
         sub.l   a3,d0
         cmpi.l  #16*8,d0
         bhi     bad_param
+        cmpi.w  #kind_rn,d7
+        bcs.s   command_alloc
+        beq.s   command_pair
+        cmpi.l  #8,d0
+        bne     bad_param
+        bra.s   command_alloc
+command_pair       cmpi.l  #16,d0
+        bne     bad_param
+command_alloc
         movem.l d1-d7/a0-a5,-(a7)
         move.l  #work_len,d1
         moveq   #-1,d2
@@ -122,7 +144,8 @@ bare_name          moveq   #0,d0
 path_arg           tst.w   d6
         beq     argument_error
         moveq   #0,d2              ; unquoted option or channel text
-        cmpi.w  #2,run_kind(a4)
+        cmpi.w  #kind_cp,run_kind(a4)
+        bhi.s   quote_path
         bne.s   arg_prefix
         move.l  arg_end(a4),d0
         sub.l   arg_cur(a4),d0
@@ -136,6 +159,7 @@ arg_prefix
         beq.s   arg_room
         cmpi.b  #'#',d0
         beq.s   arg_room
+quote_path
         cmpi.w  #path_max,d6
         bhi     argument_error
         moveq   #34,d2             ; quote a directory that may contain spaces
@@ -168,7 +192,7 @@ path_copy          move.b  0(a6,a1.l),d0
         dbra    d1,path_copy
         tst.b   d2
         beq.s   arg_save
-        cmpi.w  #1,run_kind(a4)
+        cmpi.w  #kind_ls,run_kind(a4)
         bne.s   quote_end
         cmpi.w  #4,d6               ; normalize a bare device such as WIN1
         bne.s   quote_end
@@ -209,17 +233,16 @@ run_command        movem.l a4/a6,-(a7)
         movea.l a6,a2
         lea     cmd_len(a4),a1
         lea     engine_area(a4),a0
-        tst.w   run_kind(a4)
-        bne.s   run_ls
-        bsr     cat_run
-        bra.s   engine_done
-run_ls             cmpi.w  #2,run_kind(a4)
-        beq.s   run_cp
-        bsr     ls_run
-        bra.s   engine_done
-run_cp             bsr     cp_run
+        lea     engine_table(pc),a3
+        move.w  run_kind(a4),d0
+        add.w   d0,d0
+        move.w  0(a3,d0.w),d0
+        jsr     0(a3,d0.w)
 engine_done        movem.l (a7)+,a4/a6
         bra.s   release_work
+
+engine_table       dc.w    cat_run-engine_table,ls_run-engine_table
+        dc.w    cp_run-engine_table,rn_run-engine_table,rm_run-engine_table
 
 argument_error     moveq   #ql_err_bp,d0
 release_work       move.l  d0,-(a7)
@@ -1648,7 +1671,7 @@ cp_base_path
         dbra    d1,cp_base_path
         lea     cp_dir(a3),a0
         moveq   #4,d3              ; directory stream
-        bsr     cp_open
+        bsr     file_open
         bne     cp_base_probe      ; some devices reject a bare root listing
         movea.l a0,a5
         move.w  d4,d5
@@ -1698,7 +1721,7 @@ cp_base_exact
 cp_base_close
         moveq   #0,d0
         movea.l a5,a0
-        bsr     cp_close
+        bsr     file_close
         cmp.w   d4,d5
         beq     cp_base_done
         move.w  d5,d4
@@ -1706,7 +1729,7 @@ cp_base_close
 cp_base_read_error
         moveq   #0,d0
         movea.l a5,a0
-        bsr     cp_close
+        bsr     file_close
 cp_base_probe
         ; A parent can be accessible even if its directory stream's
         ; parent cannot be listed. Probe exact prefixes as shared files
@@ -1729,14 +1752,14 @@ cp_probe_path
         dbra    d1,cp_probe_path
         lea     cp_dir(a3),a0
         moveq   #1,d3
-        bsr     cp_open
+        bsr     file_open
         bne.s   cp_probe_next
         movea.l a0,a5
         lea     cp_buffer(a3),a1
         moveq   #0,d1
         moveq   #14,d2
         moveq   #$47,d0
-        bsr     cp_io
+        bsr     file_io
         bne.s   cp_probe_close
         cmpi.w  #14,d1
         bcs.s   cp_probe_close
@@ -1763,7 +1786,7 @@ cp_probe_found
         addq.w  #1,d4
 cp_probe_close
         movea.l a5,a0
-        bsr     cp_close
+        bsr     file_close
         cmp.w   d4,d5
         bcc.s   cp_probe_next
 cp_base_done
@@ -1794,7 +1817,7 @@ cp_read_record
         moveq   #0,d1
         moveq   #64,d2
         moveq   #3,d0
-        bsr     cp_io
+        bsr     file_io
         beq.s   cp_record_count
         cmpi.l  #-10,d0
         bne.s   cp_record_status
@@ -1846,14 +1869,14 @@ cp_compare move.w  cp_src(a3),d1
 cp_open_source
         movea.l a3,a0
         moveq   #1,d3              ; shared input, held through replacement
-        bsr     cp_open
+        bsr     file_open
         bne     cp_return
         movea.l a0,a5
         lea     cp_header(a3),a1
         moveq   #0,d1
         moveq   #64,d2
         moveq   #$47,d0            ; IOF.RHDR
-        bsr     cp_io
+        bsr     file_io
         bne     cp_close_source
         cmpi.w  #14,d1
         bcs     cp_bad_source
@@ -1865,7 +1888,7 @@ cp_open_source
 
         lea     cp_dst(a3),a0
         moveq   #2,d3              ; create only if absent
-        bsr     cp_open
+        bsr     file_open
         beq     cp_new
         cmpi.l  #-8,d0             ; already exists
         bne     cp_close_source
@@ -1879,14 +1902,14 @@ cp_open_source
 cp_lock_old
         lea     cp_dst(a3),a0
         moveq   #0,d3              ; exclusive, also guards driver aliases
-        bsr     cp_open
+        bsr     file_open
         bne     cp_close_source
         movea.l a0,a4
         lea     cp_buffer(a3),a1
         moveq   #0,d1
         moveq   #64,d2
         moveq   #$47,d0
-        bsr     cp_io
+        bsr     file_io
         bne     cp_close_old
         cmpi.w  #14,d1
         bcs.s   cp_bad_old
@@ -1922,7 +1945,7 @@ cp_temp_dev
 cp_stage_try
         lea     cp_stage(a3),a0
         moveq   #2,d3
-        bsr     cp_open
+        bsr     file_open
         beq.s   cp_stage_copy
         cmpi.l  #-8,d0
         bne     cp_close_old
@@ -1937,7 +1960,7 @@ cp_stage_copy
         bne     cp_remove_stage
         lea     cp_stage(a3),a0
         moveq   #0,d3
-        bsr     cp_open
+        bsr     file_open
         bne     cp_remove_stage
         movea.l a0,a6
         lea     cp_backup(a3),a1
@@ -1947,7 +1970,7 @@ cp_stage_copy
 cp_backup_try
         movea.l a4,a0
         lea     cp_backup(a3),a1
-        bsr     cp_rename
+        bsr     file_rename
         beq.s   cp_publish
         cmpi.l  #-8,d0
         bne.s   cp_rename_error
@@ -1956,7 +1979,7 @@ cp_backup_try
         bls.s   cp_backup_try
 cp_rename_error
         movea.l a6,a0
-        bsr     cp_close
+        bsr     file_close
         cmpi.l  #-19,d0             ; rename not implemented
         beq.s   cp_legacy
         cmpi.l  #ql_err_bp,d0       ; original QDOS unknown trap
@@ -1966,42 +1989,42 @@ cp_legacy
         ; Stock drivers without rename can only replace in place.
         ; The stage has already verified the complete read and write.
         lea     cp_stage(a3),a0
-        bsr     cp_delete
+        bsr     file_delete
         bne.s   cp_close_old
         movea.l a4,a0
-        bsr     cp_close
+        bsr     file_close
         bne     cp_close_source
         movea.l a5,a0
         moveq   #0,d1
         moveq   #$42,d0             ; IOF.POSA
-        bsr     cp_io
+        bsr     file_io
         bne     cp_close_source
         lea     cp_dst(a3),a0
         moveq   #3,d3              ; overwrite through driver locking
-        bsr     cp_open
+        bsr     file_open
         bne     cp_close_source
         bra.s   cp_new
 
 cp_publish movea.l a6,a0
         lea     cp_dst(a3),a1
-        bsr     cp_rename
+        bsr     file_rename
         bne.s   cp_restore
         movea.l a6,a0
-        bsr     cp_close
+        bsr     file_close
         bne     cp_close_old        ; retain backup after a close error
         movea.l a4,a0
-        bsr     cp_close
+        bsr     file_close
         bne     cp_close_source
         lea     cp_backup(a3),a0
-        bsr     cp_delete
+        bsr     file_delete
         bra     cp_close_source
 
 cp_restore move.l  d0,-(a7)
         movea.l a4,a0
         lea     cp_dst(a3),a1
-        bsr     cp_rename           ; retain backup if restoration fails
+        bsr     file_rename           ; retain backup if restoration fails
         movea.l a6,a0
-        bsr     cp_close
+        bsr     file_close
         move.l  (a7)+,d0
 cp_remove_stage
         lea     cp_stage(a3),a0
@@ -2021,9 +2044,9 @@ cp_bad_source
         moveq   #ql_err_bp,d0
 cp_close_source
         movea.l a5,a0
-        bra     cp_close
+        bra     file_close
 cp_close_both
-        bsr     cp_close
+        bsr     file_close
         bra.s   cp_close_source
 
 cp_transfer
@@ -2031,7 +2054,7 @@ cp_transfer
         lea     cp_header(a3),a1
         moveq   #14,d2             ; SNLTCP also checks the header buffer size
         moveq   #$46,d0            ; IOF.SHDR writes the portable 14 bytes
-        bsr     cp_io
+        bsr     file_io
         bne     cp_return
         move.l  cp_header(a3),d6
 cp_copy_block
@@ -2045,7 +2068,7 @@ cp_read    movea.l a5,a0
         lea     cp_buffer(a3),a1
         moveq   #0,d1
         moveq   #3,d0              ; IO.FMUL
-        bsr     cp_io
+        bsr     file_io
         bne     cp_return
         cmp.w   d2,d1
         bne.s   cp_short
@@ -2054,7 +2077,7 @@ cp_read    movea.l a5,a0
         lea     cp_buffer(a3),a1
         moveq   #0,d1
         moveq   #7,d0              ; IO.SMUL
-        bsr     cp_io
+        bsr     file_io
         bne     cp_return
         cmp.w   d2,d1
         beq.s   cp_copy_block
@@ -2062,7 +2085,7 @@ cp_short   moveq   #-13,d0         ; incomplete transfer
         rts
 cp_flush   movea.l a6,a0
         moveq   #$41,d0            ; IOF.FLUSH
-        bsr     cp_io
+        bsr     file_io
         bne     cp_return
         cmpi.w  #64,cp_hsize(a3)
         bcs     cp_ok
@@ -2084,7 +2107,7 @@ cp_date    tst.l   d1              ; zero means unset in a header
         moveq   #$4c,d0            ; IOF.DATE
 cp_optional
         movea.l a6,a0
-        bsr     cp_io
+        bsr     file_io
         cmpi.l  #-19,d0            ; optional Level 2 or 3 calls
         beq.s   cp_ok
         cmpi.l  #ql_err_bp,d0
@@ -2094,27 +2117,11 @@ cp_ok      moveq   #0,d0
 
 cp_finish_output
         movea.l a6,a0
-cp_close   move.l  d0,-(a7)
-        moveq   #2,d0
-        trap    #2
-        move.l  (a7)+,d1
-        beq.s   cp_status
-        move.l  d1,d0
-        rts
+        bra     file_close
 cp_erase   move.l  d0,-(a7)
-        bsr.s   cp_delete
+        bsr     file_delete
         move.l  (a7)+,d0
         rts
-cp_delete  moveq   #4,d0
-        trap    #2
-        bra.s   cp_status
-cp_open    moveq   #-1,d1
-        moveq   #1,d0
-        trap    #2
-        bra.s   cp_status
-cp_rename  moveq   #$4a,d0
-cp_io      moveq   #-1,d3
-        trap    #3
 cp_status  tst.l   d0
 cp_return  rts
 
@@ -2133,7 +2140,7 @@ cp_confirm movea.l a4,a0
         bne     cp_return
 cp_get_key movea.l a4,a0
         moveq   #1,d0              ; IO.FBYTE reads a single keystroke
-        bsr     cp_io
+        bsr     file_io
         bne.s   cp_return
         moveq   #0,d6
         cmpi.b  #10,d1             ; ENTER
@@ -2194,6 +2201,130 @@ cp_fold_done rts
 
 cp_question dc.b ' already exists. Overwrite (Y/N)? '
 cp_question_end
+        even
+; Copyright (c) 2026 Steve Jennen
+; SPDX-License-Identifier: BSD-2-Clause
+
+rn_target   equ path_max+2
+file_nf     equ -7
+
+; A0 = engine workspace, A1 = argument string, A2 = interpreter base.
+rn_run     bsr     file_args
+        bne     file_done
+        bsr     cp_token
+        bmi     bad_param
+        lea     rn_target(a3),a3
+        bsr     parse_operand
+        lea     -rn_target(a3),a3
+        tst.l   d0
+        bne.s   file_done
+
+        bsr.s   file_resolve
+        lea     rn_target(a3),a3
+        bsr     cat_resolve_path
+        lea     -rn_target(a3),a3
+
+        ; Some drivers ignore the destination drive number on rename.
+        ; Require both paths to name a file on the same device and drive.
+        lea     2(a3),a0
+        bsr     cp_device
+        tst.w   d1
+        beq     bad_param
+        cmp.w   (a3),d1
+        bcc     bad_param
+        move.w  d1,d4
+        lea     rn_target+2(a3),a0
+        bsr     cp_device
+        cmp.w   d4,d1
+        bne     bad_param
+        cmp.w   rn_target(a3),d1
+        bcc     bad_param
+        lea     2(a3),a1
+        subq.w  #1,d4
+rn_device  move.b  (a0)+,d0
+        move.b  (a1)+,d2
+        eor.b   d2,d0
+        andi.b  #$df,d0            ; compare device letters case-insensitively
+        bne     bad_param
+        dbra    d4,rn_device
+
+        movea.l a3,a0
+        moveq   #0,d3              ; open the existing file exclusively
+        bsr     file_open
+        bne.s   file_done
+        movea.l a0,a5
+        lea     rn_target(a3),a1
+        bsr     file_rename
+        movea.l a5,a0
+        bra     file_close
+file_done  rts
+
+file_args  movea.l a0,a3
+        movea.l a2,a5
+        moveq   #0,d0
+        move.w  (a1)+,d0
+        lea     0(a1,d0.l),a2
+        move.b  (a1)+,d0
+        bra     parse_operand
+
+file_resolve
+        moveq   #0,d0
+        trap    #1
+        movea.l a0,a5
+        bra     cat_resolve_path
+
+rm_run     bsr.s   file_args
+        bne.s   file_done
+        movea.l a5,a6              ; keep the interpreter for a missing-file message
+        bsr.s   file_resolve
+        movea.l a3,a0
+        moveq   #1,d3              ; some drivers suppress missing-file errors on delete
+        bsr     file_open
+        bne.s   rm_status
+        bsr     file_close
+        bne.s   file_done
+        movea.l a3,a0
+        bsr     file_delete
+rm_status
+        cmpi.l  #file_nf,d0
+        bne.s   file_done
+        movea.l a6,a0
+        moveq   #0,d1              ; report on BASIC channel #0
+        bsr     basic_channel
+        bne.s   file_done
+        lea     2(a3),a1
+        move.w  (a3),d2
+        bsr     write_output
+        bne.s   file_done
+        lea     rm_not_found(pc),a1
+        moveq   #rm_not_found_end-rm_not_found,d2
+        bra     write_output
+
+file_close move.l  d0,-(a7)
+        moveq   #2,d0
+        trap    #2
+        move.l  (a7)+,d1
+        beq.s   file_status
+        move.l  d1,d0
+        rts
+file_delete
+        moveq   #4,d0
+        trap    #2
+        bra.s   file_status
+file_open  moveq   #-1,d1
+        moveq   #1,d0
+        trap    #2
+        bra.s   file_status
+file_rename
+        moveq   #$4a,d0
+file_io    moveq   #-1,d3
+        trap    #3
+file_status
+        tst.l   d0
+        rts
+
+rm_not_found dc.b ': not found',10
+rm_not_found_end
         even
 ; Copyright (c) 2026 Steve Jennen
 ; SPDX-License-Identifier: BSD-2-Clause

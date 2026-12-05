@@ -1,0 +1,124 @@
+; Copyright (c) 2026 Steve Jennen
+; SPDX-License-Identifier: BSD-2-Clause
+
+rn_target   equ path_max+2
+file_nf     equ -7
+
+; A0 = engine workspace, A1 = argument string, A2 = interpreter base.
+rn_run     bsr     file_args
+        bne     file_done
+        bsr     cp_token
+        bmi     bad_param
+        lea     rn_target(a3),a3
+        bsr     parse_operand
+        lea     -rn_target(a3),a3
+        tst.l   d0
+        bne.s   file_done
+
+        bsr.s   file_resolve
+        lea     rn_target(a3),a3
+        bsr     cat_resolve_path
+        lea     -rn_target(a3),a3
+
+        ; Some drivers ignore the destination drive number on rename.
+        ; Require both paths to name a file on the same device and drive.
+        lea     2(a3),a0
+        bsr     cp_device
+        tst.w   d1
+        beq     bad_param
+        cmp.w   (a3),d1
+        bcc     bad_param
+        move.w  d1,d4
+        lea     rn_target+2(a3),a0
+        bsr     cp_device
+        cmp.w   d4,d1
+        bne     bad_param
+        cmp.w   rn_target(a3),d1
+        bcc     bad_param
+        lea     2(a3),a1
+        subq.w  #1,d4
+rn_device  move.b  (a0)+,d0
+        move.b  (a1)+,d2
+        eor.b   d2,d0
+        andi.b  #$df,d0            ; compare device letters case-insensitively
+        bne     bad_param
+        dbra    d4,rn_device
+
+        movea.l a3,a0
+        moveq   #0,d3              ; open the existing file exclusively
+        bsr     file_open
+        bne.s   file_done
+        movea.l a0,a5
+        lea     rn_target(a3),a1
+        bsr     file_rename
+        movea.l a5,a0
+        bra     file_close
+file_done  rts
+
+file_args  movea.l a0,a3
+        movea.l a2,a5
+        moveq   #0,d0
+        move.w  (a1)+,d0
+        lea     0(a1,d0.l),a2
+        move.b  (a1)+,d0
+        bra     parse_operand
+
+file_resolve
+        moveq   #0,d0
+        trap    #1
+        movea.l a0,a5
+        bra     cat_resolve_path
+
+rm_run     bsr.s   file_args
+        bne.s   file_done
+        movea.l a5,a6              ; keep the interpreter for a missing-file message
+        bsr.s   file_resolve
+        movea.l a3,a0
+        moveq   #1,d3              ; some drivers suppress missing-file errors on delete
+        bsr     file_open
+        bne.s   rm_status
+        bsr     file_close
+        bne.s   file_done
+        movea.l a3,a0
+        bsr     file_delete
+rm_status
+        cmpi.l  #file_nf,d0
+        bne.s   file_done
+        movea.l a6,a0
+        moveq   #0,d1              ; report on BASIC channel #0
+        bsr     basic_channel
+        bne.s   file_done
+        lea     2(a3),a1
+        move.w  (a3),d2
+        bsr     write_output
+        bne.s   file_done
+        lea     rm_not_found(pc),a1
+        moveq   #rm_not_found_end-rm_not_found,d2
+        bra     write_output
+
+file_close move.l  d0,-(a7)
+        moveq   #2,d0
+        trap    #2
+        move.l  (a7)+,d1
+        beq.s   file_status
+        move.l  d1,d0
+        rts
+file_delete
+        moveq   #4,d0
+        trap    #2
+        bra.s   file_status
+file_open  moveq   #-1,d1
+        moveq   #1,d0
+        trap    #2
+        bra.s   file_status
+file_rename
+        moveq   #$4a,d0
+file_io    moveq   #-1,d3
+        trap    #3
+file_status
+        tst.l   d0
+        rts
+
+rm_not_found dc.b ': not found',10
+rm_not_found_end
+        even

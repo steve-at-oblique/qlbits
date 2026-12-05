@@ -18,6 +18,7 @@ def run(binary, rom, toolkit=None):
         (drive / "notes_txt").write_bytes(b"first\r\nsecond\rthird\n")
         (drive / "item_aa").write_bytes(b"a")
         (drive / "item_bb").write_bytes(b"bbbb")
+        (drive / "remove me").write_bytes(b"disposable")
 
         # Q-emuLator short header and a 68000 job that removes itself
         # with status 0. The padding forces several block transfers.
@@ -59,7 +60,18 @@ def run(binary, rom, toolkit=None):
             "CP mdv2_sample_job,mdv1_",
             "EXEC_W mdv1_sample_job",
             "CP mdv1_sample_job,mdv2_roundtrip",
-            "EXEC_W mdv2_roundtrip",
+            "RN mdv2_roundtrip,MDV2_renamed_job",
+            "EXEC_W mdv2_renamed_job",
+        ])
+        if toolkit:
+            boot.extend(["DATA_USE mdv1_", "RN item_aa,item_cc"])
+        rm_path = '"remove me"' if toolkit else '"mdv1_remove me"'
+        boot.extend([
+            "CLOSE #0",
+            "OPEN_NEW #0,mdv1_rm_out",
+            f"RM {rm_path}",
+            f"RM {rm_path}",
+            "CLOSE #0",
             "OPEN_NEW #3,mdv1_done",
             'PRINT #3,"done"',
             "CLOSE #3",
@@ -87,6 +99,7 @@ def run(binary, rom, toolkit=None):
             "done": b"done\n",
             "copy": b"bbbb",
             "copy2": b"first\r\nsecond\rthird\n",
+            "rm_out": b"mdv1_remove me: not found\n",
         }
         for name, wanted in expected.items():
             output = drive / name
@@ -96,7 +109,12 @@ def run(binary, rom, toolkit=None):
                                  + log.decode(errors="replace"))
         assert (drive2 / "notes_txt").read_bytes() == expected["copy2"]
         assert (drive / "sample_job").read_bytes() == executable
-        assert (drive2 / "roundtrip").read_bytes() == executable
+        assert (drive2 / "renamed_job").read_bytes() == executable
+        assert not (drive2 / "roundtrip").exists()
+        assert not (drive / "remove me").exists()
+        if toolkit:
+            assert (drive / "item_cc").read_bytes() == b"a"
+            assert not (drive / "item_aa").exists()
         assert not list(drive.glob("?p00?"))
         print("Toolkit II LRESPR passed" if toolkit else "Stock QDOS RESPR/LBYTES/CALL passed")
 
