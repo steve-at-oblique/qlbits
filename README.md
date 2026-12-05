@@ -106,7 +106,7 @@ can lose the old destination.
 
 ```basic
 RN win1_file1,win1_file2
-RM win1_fubar
+RM win1_missing_file
 ```
 
 `RN` renames a file on the same drive. The drive must support native rename.
