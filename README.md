@@ -121,3 +121,7 @@ Other file errors still come back as BASIC errors.
 
 Interested in more software for the Sinclair QL? Visit my [GitHub profile](https://github.com/steve-at-oblique) for a collection of my other QL projects.
 
+
+## Copyright
+
+Copyright 2026 Steve Jennen. See [LICENSE](LICENSE) for the BSD 2-Clause license.
