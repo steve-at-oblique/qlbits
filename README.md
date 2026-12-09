@@ -116,3 +116,8 @@ Bare names use `DATA_USE` when set, so `RN file1,file2` works after
 `RM` returns silently after deleting the file. If the file is missing, it
 prints `win1_missing_file: not found` on BASIC channel #0 and returns to BASIC.
 Other file errors still come back as BASIC errors.
+
+## Related Projects
+
+Interested in more software for the Sinclair QL? Visit my [GitHub profile](https://github.com/steve-at-oblique) for a collection of my other QL projects.
+
