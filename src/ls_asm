@@ -61,14 +61,13 @@ ls_display_wide equ 3
 
 ; A0 = engine workspace, A1 = argument string, A2 = interpreter base.
 ls_run
-        lea     ls_local_len+ls_search_len+4+ls_hdr_len(a0),a3
+        lea     viewer_base(a0),a3
         movea.l a2,a5
         lea     ls_arg_option(pc),a6
         clr.w   ls_sort_field(a3)     ; name ascending
         clr.w   ls_display_mode(a3)
         clr.w   ls_prefix_len(a3)
         clr.w   ls_dir_len(a3)
-        clr.w   (a3)               ; no explicit path yet
         bsr     parse_args
         tst.l   d0
         bne     ls_return
@@ -150,13 +149,15 @@ ls_directory_closed   tst.l   d0
 ls_print_entries      move.l  a6,d0
         beq.s   ls_free_all
         bsr     ls_format_line
-        movea.l a3,a1
-        bsr     write_output
+        bsr     ls_write_line
         bne.s   ls_free_all
         movea.l ls_ent_next(a6),a6
         bra.s   ls_print_entries
 
-ls_free_all           move.l  d0,-(a7)
+ls_free_all           tst.l   d0
+        ble.s   ls_release
+        moveq   #0,d0              ; user quit
+ls_release            move.l  d0,-(a7)
 ls_free_one           move.l  ls_block_head(a3),d0
         beq.s   ls_blocks_freed
         movea.l d0,a0
@@ -215,8 +216,7 @@ ls_column_pad         move.b  #' ',(a1)+
         bcs.s   ls_column_pad
         bra.s   ls_column_item
 ls_column_end         bsr     ls_end_line
-        movea.l a3,a1
-        bsr     write_output
+        bsr     ls_write_line
         bne     ls_free_all
         move.l  a6,d0
         bne.s   ls_column_row
@@ -290,15 +290,44 @@ ls_size_error         moveq #ls_ql_err_fe,d0
 ls_size_return        tst.l d0
         rts
 
-ls_print_header       movea.l ls_search_ptr(a3),a1
-        move.w  (a1)+,d2
+ls_print_header       movea.l ls_search_ptr(a3),a0
+        movea.l a3,a1
+        move.w  (a0)+,d1
+        cmpi.w  #ls_line_len-2,d1
+        bhi     bad_param
+        bra.s   ls_header_test
+ls_header_copy        move.b  (a0)+,(a1)+
+ls_header_test        dbra    d1,ls_header_copy
+        move.b  #':',(a1)+
+        bsr     ls_end_line
+
+; D2 includes LF. A line exactly as wide as the window still fits one row.
+; A5 and D7 are free once the directory is closed.
+ls_write_line         movea.l a3,a1
+        tst.w   page_limit(a3)
+        beq     write_output
+        movea.l a1,a5
+        move.w  d2,d7
+ls_row                move.w  page_count(a3),d0
+        cmp.w   page_limit(a3),d0
+        bcs.s   ls_row_ready
+        bsr     page_prompt
+        bne.s   ls_page_stop
+ls_row_ready          addq.w  #1,page_count(a3)
+        movea.l a5,a1
+        move.w  d7,d2
+        subq.w  #1,d2
+        cmp.w   page_cols(a3),d2
+        bls.s   ls_last_part
+        move.w  page_cols(a3),d2
+        sub.w   d2,d7
+        adda.w  d2,a5
         bsr     write_output
-        bne.s   ls_header_done
-        lea     ls_header_end(pc),a1
-        moveq   #2,d2
+        beq.s   ls_row
+        rts
+ls_last_part          move.w  d7,d2
         bra     write_output
-ls_header_done        rts
-ls_header_end         dc.b    ':',10
+ls_page_stop          rts
 
 ; An explicit qualified path ending in '_' names a directory. Otherwise
 ; open its parent and match the final component locally. A bare prefix
@@ -587,7 +616,7 @@ ls_format_line        movea.l a3,a1
         moveq   #'K',d7
 ls_size_setup         moveq   #0,d5
         moveq   #5,d4
-ls_size_digit         bsr     ls_decimal_digit
+ls_size_digit         bsr     decimal_digit
         or.b    d1,d5
         bne.s   ls_size_print
         cmpi.w  #5,d4               ; six columns, including any K suffix
@@ -596,7 +625,7 @@ ls_size_digit         bsr     ls_decimal_digit
         beq.s   ls_size_pad
         cmpi.w  #4,d4
         beq.s   ls_size_next
-ls_size_pad           move.b  #-16,d1  ; space after adding ASCII '0'
+ls_size_pad           moveq   #-16,d1  ; space after adding ASCII '0'
 ls_size_print         addi.b  #48,d1
         move.b  d1,(a1)+
 ls_size_next          dbra    d4,ls_size_digit
@@ -687,7 +716,7 @@ ls_found_month        move.l  d0,d3
         move.b  #'-',(a1)+
         move.l  d3,d0
         lea     ls_time_units(pc),a2
-        bsr     ls_decimal_digit       ; at most 30 days, counted from zero
+        bsr     decimal_digit       ; at most 30 days, counted from zero
         addq.w  #1,d1
         move.l  d0,d3
         move.w  d1,d0
@@ -695,7 +724,7 @@ ls_found_month        move.l  d0,d3
         move.b  #' ',(a1)+
 
         move.l  d3,d0
-        bsr     ls_decimal_digit
+        bsr     decimal_digit
         move.l  d0,d3
         move.w  d1,d0
         bsr     ls_two_digits
@@ -713,13 +742,13 @@ ls_two_digits         andi.l  #$ffff,d0
         move.b  d0,(a1)+
         rts
 
-ls_emit_digit         bsr.s   ls_decimal_digit
+ls_emit_digit         bsr.s   decimal_digit
         addi.b  #48,d1
         move.b  d1,(a1)+
         rts
 
 ; Consume a unit from (A2)+, returning quotient in D1 and remainder in D0.
-ls_decimal_digit      moveq   #0,d1
+decimal_digit         moveq   #0,d1
         move.l  (a2)+,d2
 ls_divide_unit        cmp.l   d2,d0
         bcs.s   ls_unit_done
@@ -728,7 +757,9 @@ ls_divide_unit        cmp.l   d2,d0
         bra.s   ls_divide_unit
 ls_unit_done          rts
 
-ls_powers             dc.l    1000000,100000,10000,1000,100,10
+; LS sizes, CAT line numbers and LS years share one descending table.
+ls_powers             dc.l    1000000,100000
+cat_num_powers        dc.l    10000
 ls_year_powers        dc.l    1000,100,10
 ls_time_units         dc.l    86400,3600
 ls_month_seconds      dc.l    2678400,2419200,2678400,2592000,2678400,2592000

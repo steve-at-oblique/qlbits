@@ -6,6 +6,33 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 
+def paging_checks():
+    # On a fresh JS boot BASIC #1 is CON channel index 2. Feed its empty
+    # keyboard queue and log the number of bytes consumed by each command.
+    yield "WINDOW #1,120,40,32,30"
+    yield "CSIZE #1,0,0"  # 20 columns, four rows including the prompt
+    yield "OPEN_NEW #3,mdv1_prompts"
+    yield "k=PEEK_L(PEEK_L(PEEK_L(163960)+8)+104)"
+    for command, keys in [
+        ('LS mdv1_item,"-1p"', "q"),       # header + two names fit exactly
+        ('LS mdv1_item,"-p"', " q"),        # automatic break after three rows
+        ('LS mdv1_item,"-p1"', "    q"),    # each detailed line wraps once
+        ('LS mdv1_item,"-C3p1"', "\nq"),  # both names on one row
+        ('LS mdv1_item,"-Cp1"', " q"),
+        ('LS mdv1_item,"-1p1"', "Q "),     # quit at first prompt
+        ('CAT mdv1_notes_txt,"-p1"', " \nq"),
+        ('CAT mdv1_notes_txt,"-p1"', "\x1b "),
+    ]:
+        for offset, key in enumerate(keys, 16):
+            yield f"POKE k+{offset},{ord(key)}"
+        yield "POKE_L k+12,k+16"
+        yield f"POKE_L k+8,k+{16 + len(keys)}"
+        yield command
+        yield "PRINT #3,PEEK_L(k+12)-k-16"
+    yield "POKE_L k+12,PEEK_L(k+8)"
+    yield "CLOSE #3"
+
+
 def run(binary, rom, toolkit=None):
     with TemporaryDirectory(prefix="qlbits-") as temp:
         root = Path(temp)
@@ -16,6 +43,7 @@ def run(binary, rom, toolkit=None):
         shutil.copyfile(rom, root / "qdos.rom")
         (drive / "qlbits_rext").write_bytes(binary)
         (drive / "notes_txt").write_bytes(b"first\r\nsecond\rthird\n")
+        (drive / "mixed_txt").write_bytes(b"x" * 255 + b"\r\n\n\tend\x7f\x01\r")
         (drive / "item_aa").write_bytes(b"a")
         (drive / "item_bb").write_bytes(b"bbbb")
         (drive / "remove me").write_bytes(b"disposable")
@@ -48,10 +76,13 @@ def run(binary, rom, toolkit=None):
         boot.extend([
             'p$="mdv1_notes_txt"',
             "OPEN_NEW #3,mdv1_cat_out",
-            'CAT p$,"-n","#3"',
+            'CAT p$,"-np1","#3"',
+            "CLOSE #3",
+            "OPEN_NEW #3,mdv1_mixed_out",
+            'CAT mdv1_mixed_txt,"-n","#3"',
             "CLOSE #3",
             "OPEN_NEW #3,mdv1_ls_out",
-            'LS mdv1_item,"-sr1","#3"',
+            'LS mdv1_item,"-sr1p1","#3"',
             "CLOSE #3",
             "CP mdv1_notes_txt,mdv1_copy",
             'CP "mdv1_notes_txt mdv1_copy2"',
@@ -60,11 +91,12 @@ def run(binary, rom, toolkit=None):
             "CP mdv2_sample_job,mdv1_",
             "EXEC_W mdv1_sample_job",
             "CP mdv1_sample_job,mdv2_roundtrip",
-            "RN mdv2_roundtrip,MDV2_renamed_job",
-            "EXEC_W mdv2_renamed_job",
+            "EXEC_W mdv2_roundtrip",
         ])
         if toolkit:
-            boot.extend(["DATA_USE mdv1_", "RN item_aa,item_cc"])
+            boot.append("DATA_USE mdv1_")
+        else:
+            boot.extend(paging_checks())
         rm_path = '"remove me"' if toolkit else '"mdv1_remove me"'
         boot.extend([
             "CLOSE #0",
@@ -95,12 +127,15 @@ def run(binary, rom, toolkit=None):
 
         expected = {
             "cat_out": b"\n    1 first\n    2 second\n    3 third\n",
+            "mixed_out": b"\n    1 " + b"x" * 255 + b"\n    2 \n    3 \tend\n",
             "ls_out": b"\nmdv1_item:\nitem_bb\nitem_aa\n",
             "done": b"done\n",
             "copy": b"bbbb",
             "copy2": b"first\r\nsecond\rthird\n",
             "rm_out": b"mdv1_remove me: not found\n",
         }
+        if not toolkit:
+            expected["prompts"] = b"0\n1\n4\n1\n1\n1\n2\n1\n"
         for name, wanted in expected.items():
             output = drive / name
             actual = output.read_bytes() if output.exists() else None
@@ -109,12 +144,8 @@ def run(binary, rom, toolkit=None):
                                  + log.decode(errors="replace"))
         assert (drive2 / "notes_txt").read_bytes() == expected["copy2"]
         assert (drive / "sample_job").read_bytes() == executable
-        assert (drive2 / "renamed_job").read_bytes() == executable
-        assert not (drive2 / "roundtrip").exists()
+        assert (drive2 / "roundtrip").read_bytes() == executable
         assert not (drive / "remove me").exists()
-        if toolkit:
-            assert (drive / "item_cc").read_bytes() == b"a"
-            assert not (drive / "item_aa").exists()
         assert not list(drive.glob("?p00?"))
         print("Toolkit II LRESPR passed" if toolkit else "Stock QDOS RESPR/LBYTES/CALL passed")
 
