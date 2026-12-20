@@ -1,6 +1,7 @@
 .DS_Store
 __pycache__/
 PROGRESS.md
+AGENTS.md
 /tests/*
 !/tests/smoke.py
 !/tests/cp_matrix.py

@@ -48,11 +48,12 @@ init               lea     proc_tab(pc),a1
 init_done          movem.l (a7)+,d0-d3/a0-a1/a4
         rts
 
-install_banner     dc.b    'QLbits 1.5.0 installed: CAT, LS, CP, RM',10
+install_banner     dc.b    'QLbits 1.6.0 installed: CAT, LS, CP, RM',10
         dc.b    'Copyright 2026 Steve Jennen, BSD 2-Clause',10
 install_end
 history_banner     dc.b    'Command history enabled',10
 history_banner_end
+        even
 
 proc_tab           dc.w    4
 cat_slot           dc.w    cat_cmd-cat_slot
@@ -190,6 +191,15 @@ path_copy          move.b  0(a6,a1.l),d0
         bcs.s   quote_end
         cmpi.b  #'8',d0
         bhi.s   quote_end
+        lea     -4(a2),a0           ; don't turn a pattern like *ab1 into *ab1_
+        moveq   #2,d1
+device_letter
+        move.b  (a0)+,d0
+        ori.b   #$20,d0
+        subi.b  #'a',d0
+        cmpi.b  #25,d0
+        bhi.s   quote_end
+        dbra    d1,device_letter
         move.b  #'_',(a2)+
         addq.w  #1,d5
 quote_end          move.b  d2,(a2)

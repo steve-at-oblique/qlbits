@@ -32,6 +32,12 @@ def fixtures(left, right, left_device, right_device):
             ql_source = source.relative_to(origin).as_posix().replace("/", "_")
             commands.append(f"CP {source_device}_{ql_source},{target_device}_{output}")
             expected[target / (output or filename)] = data
+        for suffix in ("one", "two"):
+            name = f"{source_device}_{suffix}_asm"
+            data = name.encode()
+            (origin / "parent/inner_dir" / name).write_bytes(data)
+            expected[target / name] = data
+        commands.append(f'CP "{source_device}_parent_inner_dir_*_asm",{target_device}_')
     return commands, expected
 
 

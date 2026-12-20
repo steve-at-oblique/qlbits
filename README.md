@@ -1,4 +1,4 @@
-# QLbits 1.5.0
+# QLbits 1.6.0
 
 A resident Motorola 68000 SuperBASIC toolkit for the Sinclair QL. Load the raw
 binary once per boot. `CAT`, `LS`, `CP`, and `RM` run synchronously and
@@ -17,7 +17,7 @@ On stock QDOS, use the byte count of the binary you are loading. Use the same
 device where you copied the binary, such as `mdv1_` on an unexpanded QL.
 
 ```basic
-a = RESPR(7126)
+a = RESPR(7800)
 LBYTES mdv1_qlbits_rext,a
 CALL a
 ```
@@ -51,7 +51,46 @@ channel. `CAT` normalizes line endings and optionally numbers lines with
 `-n`. `LS` accepts a device, a directory, or a filename prefix. It sorts by name
 (`-n`), size (`-s`), or date (`-t`), with `-r` for reverse order.
 Use `-1` for names only, `-C` for columns, or `-C3` for wide columns.
-With no path, `LS` uses `DATA_USE` when set and `MDV1_` on stock QDOS.
+With no path, `LS` uses the configured data directory, falling back to
+`MDV1_` when none is set.
+
+## Wildcards
+
+Use `LS` to preview the files that `CP` or `RM` will select. Quote the
+pattern so SuperBASIC passes it as text.
+
+```basic
+LS "*_asm","-1"
+CP "*_asm",win2_
+RM "*_asm"
+```
+
+All three commands use the same case-insensitive search in one directory.
+`*` matches zero or more characters and `?` matches exactly one. The
+pattern must match the entire filename. Wildcard searches skip directories
+and do not search inside them. Without wildcards, `LS` still accepts a
+filename prefix, and `CP` and `RM` use literal filenames.
+
+```basic
+LS "qlbits*"
+LS "win1_qlbits*_asm"
+LS "win1_part??_asm"
+CP "win1_source_*_asm",win2_
+```
+
+Bare patterns use the same default directory as `LS`. For a particular
+directory, give the device and directory before the pattern. For example,
+if `win1_source_` is a directory, the last command copies its matching
+files to `win2_` using their filenames without the parent path.
+
+Wildcard `CP` requires a destination ending in `_` with no wildcards.
+Existing files still prompt individually unless you use `-f`. Wildcard
+`RM` shows the match count and asks once on channel #0. Press Y to delete
+the entire selection, or N or Enter to cancel.
+
+Both commands collect the full list before changing any files. With no
+matches they return silently. A file error stops the operation and leaves
+earlier changes in place.
 
 ## Pagination
 
@@ -75,7 +114,7 @@ The feature requires the ROM's original console driver on channel #0.
 Look for `Command history enabled` at startup. On SMSQ/E, use SBASIC's
 built-in command history.
 
-QLbits keeps up to 10 nonblank commands in RAM and stores consecutive
+QLbits keeps up to 20 nonblank commands in RAM and stores consecutive
 identical commands once. Up stops at the oldest command. Down past the
 newest command restores your draft and its cursor position. You can edit
 a recalled command before pressing Enter. `EDIT`, `AUTO`, program

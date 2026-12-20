@@ -33,6 +33,64 @@ def paging_checks():
     yield "CLOSE #3"
 
 
+def wildcard_checks(drive, drive2, toolkit):
+    # Separate flat names and real subdirectories. Exercise multiple arena
+    # blocks, spaces, zero-length star matches and case-insensitive matching.
+    names = ["_asm", "one two_asm", "a_b_asm", "z_asm"]
+    names += [f"source{i:02}_asm" for i in range(14)]
+    keep = ["z_asm2", "x_as", "qlbits_one", "qlbits_two", "testab1"]
+    for name in names + keep:
+        (drive / name).write_text(name)
+    subdir = drive / "nested"
+    subdir.mkdir()
+    (subdir / "nested_file_asm").write_bytes(b"subdirectory")
+    (subdir / "other_txt").write_bytes(b"other")
+    steps = []
+    pattern = "*_ASM" if toolkit else "mdv1_*_ASM"
+    expected = {}
+
+    def listing(label, mask, matches):
+        steps.extend([f"OPEN_NEW #3,mdv1_{label}", f'LS "{mask}","-1","#3"', "CLOSE #3"])
+        expected[label] = ("\n" + mask + ":\n" + "".join(n + "\n" for n in sorted(matches))).encode()
+
+    def respond(command, answer):
+        # On JS, BASIC channel #0 uses CON index 1. Supply one key only.
+        steps.extend(["k=PEEK_L(PEEK_L(PEEK_L(163960)+4)+104)",
+                      f"POKE k+16,{ord(answer)}", "POKE_L k+12,k+16",
+                      "POKE_L k+8,k+17", command])
+
+    listing("matches", pattern, names)
+    listing("prefix", "mdv1_qlbits*", ["qlbits_one", "qlbits_rext", "qlbits_two"])
+    listing("flat", "mdv1_qlbits_*o", ["qlbits_two"])
+    listing("multi", "mdv1_**u*e0?_asm", names[4:14])
+    listing("folders", "mdv1_nest*", [])
+    listing("child", "mdv1_nested_*_asm", ["nested_file_asm"])
+    if toolkit:
+        listing("digit", "*ab1", ["testab1"])
+    steps.extend([f'CP "{pattern}",mdv2_', 'CP "mdv1_nested_*_asm",mdv2_',
+                  'CP "mdv1_nomatch*",mdv2_', 'RM "mdv1_nomatch*"'])
+    respond('CP "mdv1_nested_*_asm",mdv2_', "n")
+    steps.append('CP "-f mdv1_nested_*_asm mdv2_"')
+    respond(f'RM "{pattern}"', "n")
+    listing("declined", pattern, names)
+    respond(f'RM "{pattern}"', "Y")
+    listing("remaining", pattern, [])
+    respond('RM "mdv1_nested_*_asm"', "y")
+
+    def verify():
+        listed = (drive / "matches").read_text().splitlines()[2:]
+        copied = {p.name for p in drive2.iterdir()} - {"sample_job", "notes_txt", "roundtrip", "nested_file_asm"}
+        deleted = {n for n in names + keep if not (drive / n).exists()}
+        assert set(listed) == copied == deleted, (listed, copied, deleted)
+        for name in listed:
+            assert (drive2 / name).read_text() == name
+        assert (drive2 / "nested_file_asm").read_bytes() == b"subdirectory"
+        assert not (subdir / "nested_file_asm").exists()
+        assert (subdir / "other_txt").read_bytes() == b"other"
+
+    return steps, expected, verify
+
+
 def run(binary, rom, toolkit=None):
     with TemporaryDirectory(prefix="qlbits-") as temp:
         root = Path(temp)
@@ -97,6 +155,8 @@ def run(binary, rom, toolkit=None):
             boot.append("DATA_USE mdv1_")
         else:
             boot.extend(paging_checks())
+        steps, listings, verify_wildcards = wildcard_checks(drive, drive2, toolkit)
+        boot.extend(steps)
         rm_path = '"remove me"' if toolkit else '"mdv1_remove me"'
         boot.extend([
             "CLOSE #0",
@@ -129,6 +189,7 @@ def run(binary, rom, toolkit=None):
             "cat_out": b"\n    1 first\n    2 second\n    3 third\n",
             "mixed_out": b"\n    1 " + b"x" * 255 + b"\n    2 \n    3 \tend\n",
             "ls_out": b"\nmdv1_item:\nitem_bb\nitem_aa\n",
+            **listings,
             "done": b"done\n",
             "copy": b"bbbb",
             "copy2": b"first\r\nsecond\rthird\n",
@@ -142,6 +203,7 @@ def run(binary, rom, toolkit=None):
             if actual != wanted:
                 raise SystemExit(f"{name}: expected {wanted!r}, got {actual!r}\n"
                                  + log.decode(errors="replace"))
+        verify_wildcards()
         assert (drive2 / "notes_txt").read_bytes() == expected["copy2"]
         assert (drive / "sample_job").read_bytes() == executable
         assert (drive2 / "roundtrip").read_bytes() == executable

@@ -54,10 +54,16 @@ cp_resolve movea.l a5,a4             ; keep interpreter for the prompt
         moveq   #0,d0
         trap    #1
         movea.l a0,a5
-        bsr     cat_resolve_path
         lea     cp_dst(a3),a3
         bsr     cat_resolve_path
+        movea.l a3,a0
+        bsr     has_wild
+        bne     bad_param
         lea     -cp_dst(a3),a3
+        movea.l a3,a0
+        bsr     has_wild
+        bne     wild_copy
+        bsr     cat_resolve_path
         ; A device or directory prefix ending in '_' takes the source leaf.
         lea     cp_dst+2(a3),a1
         move.w  cp_dst(a3),d2
@@ -66,18 +72,25 @@ cp_resolve movea.l a5,a4             ; keep interpreter for the prompt
         bne     cp_compare
         bsr     cp_basename
         ble     bad_param
-        lea     cp_dst+2(a3),a1
-        move.w  cp_dst(a3),d2
-        adda.w  d2,a1
+cp_add_leaf
+        lea     cp_dst(a3),a1
+        bsr     append_leaf
+        bne     cp_return
+        bra     cp_compare
+
+append_leaf
+        move.w  (a1),d2
         add.w   d1,d2
         cmpi.w  #path_max,d2
         bhi     bad_param
-        move.w  d2,cp_dst(a3)
+        move.w  d2,(a1)+
+        adda.w  d2,a1
+        suba.w  d1,a1
         subq.w  #1,d1
 cp_append  move.b  (a0)+,(a1)+
         dbra    d1,cp_append
-
-        bra     cp_compare
+        moveq   #0,d0
+        rts
 
 ; Find the basename by walking directory records. A flat exact match
 ; takes precedence over a directory prefix, and the longest prefix wins.
@@ -178,7 +191,7 @@ cp_base_probe
 cp_probe_next
         subq.w  #1,d5
         cmp.w   d4,d5
-        bls.s   cp_base_done
+        bls     cp_base_done
         cmpi.b  #'_',cp_src+2(a3,d5.w)
         bne.s   cp_probe_next
         lea     cp_dir+2(a3),a1
@@ -204,8 +217,11 @@ cp_probe_path
         bcs.s   cp_probe_close
         cmpi.b  #-1,cp_buffer+5(a3)
         bne.s   cp_probe_close
-        ; A flat file can share the directory's prefix. Confirm that
-        ; the candidate directory actually lists the requested child.
+        ; A wildcard selects children in the directory we just verified.
+        ; For a literal source, check for the specific child as before.
+        movea.l a3,a0
+        bsr     has_wild
+        bne.s   cp_probe_found
 cp_probe_read
         bsr     cp_read_record
         bne.s   cp_probe_close
@@ -227,7 +243,7 @@ cp_probe_close
         movea.l a5,a0
         bsr     file_close
         cmp.w   d4,d5
-        bcc.s   cp_probe_next
+        bcc     cp_probe_next
 cp_base_done
         lea     cp_src+2(a3,d4.w),a0
         move.w  cp_src(a3),d1

@@ -32,13 +32,14 @@ ls_sort_field  equ ls_block_head+20
 ls_sort_flip   equ ls_block_head+21
 ls_display_mode equ ls_block_head+22
 ls_column_width equ ls_block_head+23
+ls_wild        equ ls_column_width       ; reused after collection
 ls_prefix_len  equ ls_block_head+24       ; length of filename prefix filter (0 = none)
 ls_prefix_buf  equ ls_block_head+26       ; up to 36 prefix characters
 ls_dir_len     equ ls_block_head+62       ; parent prefix length, excluding device
 ls_search_buf  equ ls_block_head-ls_search_len
-ls_search_ptr  equ ls_search_buf-4
 ls_dir_ptr     equ ls_line_len       ; resolved directory path
 ls_probe_path  equ ls_dir_ptr+4     ; length word plus up to 64 path bytes
+ls_search_ptr  equ ls_probe_path+ls_search_len
 
 ; Packed entries are word-aligned. Each block starts with a link to
 ; the previous block. Entries link independently in sorted order.
@@ -74,6 +75,48 @@ ls_run
         bsr     prepare_io
         tst.l   d0
         bne     ls_return
+        bsr     ls_scan
+        tst.l   d0
+        bne.s   ls_free_all
+        bsr     ls_print_header
+        tst.l   d0
+        bne.s   ls_free_all
+        movea.l ls_entry_head(a3),a6
+        cmpi.b  #ls_display_columns,ls_display_mode(a3)
+        bcc     ls_print_columns
+
+ls_print_entries      move.l  a6,d0
+        beq     ls_free_all
+        bsr     ls_format_line
+        bsr     ls_write_line
+        bne.s   ls_free_all
+        movea.l ls_ent_next(a6),a6
+        bra.s   ls_print_entries
+
+ls_free_all           tst.l   d0
+        ble.s   ls_release
+        moveq   #0,d0              ; user quit
+ls_release            move.l  d0,-(a7)
+ls_free_one           move.l  ls_block_head(a3),d0
+        beq.s   ls_blocks_freed
+        movea.l d0,a0
+        move.l  (a0),ls_block_head(a3)
+        moveq   #ls_ql_mt_rechp,d0
+        move.l  a3,-(a7)
+        trap    #1
+        movea.l (a7)+,a3
+        bra.s   ls_free_one
+ls_blocks_freed       move.l  (a7)+,d0
+ls_return           rts
+
+; Collect a snapshot before printing, copying or deleting any files.
+ls_scan
+        clr.l   ls_block_head(a3)
+        clr.l   ls_block_next(a3)
+        clr.l   ls_block_end(a3)
+        clr.l   ls_entry_head(a3)
+        clr.l   ls_entry_tail(a3)
+
         lea     -ls_hdr_len(a3),a6
         bsr     ls_select_path
         tst.l   d0
@@ -84,12 +127,6 @@ ls_run
         tst.l   d0
         bne     ls_return
         movea.l a0,a5
-
-        clr.l   ls_block_head(a3)
-        clr.l   ls_block_next(a3)
-        clr.l   ls_block_end(a3)
-        clr.l   ls_entry_head(a3)
-        clr.l   ls_entry_tail(a3)
 
 ls_next_entry         movea.l a5,a0
         movea.l a6,a1
@@ -130,49 +167,12 @@ ls_collect_entry      bsr ls_collect
 ls_bad_record         moveq   #ls_ql_err_fe,d0
         bra.s   ls_close_directory
 ls_end_directory      moveq   #0,d0
-ls_close_directory    move.l  d0,-(a7)
-        movea.l a5,a0
-        moveq   #ls_ql_io_close,d0
-        trap    #2
-        move.l  (a7)+,d1
-        beq.s   ls_directory_closed
-        move.l  d1,d0
-ls_directory_closed   tst.l   d0
-        bne.s   ls_free_all
-        bsr     ls_print_header
-        tst.l   d0
-        bne.s   ls_free_all
-        movea.l ls_entry_head(a3),a6
-        cmpi.b  #ls_display_columns,ls_display_mode(a3)
-        bcc     ls_print_columns
-
-ls_print_entries      move.l  a6,d0
-        beq.s   ls_free_all
-        bsr     ls_format_line
-        bsr     ls_write_line
-        bne.s   ls_free_all
-        movea.l ls_ent_next(a6),a6
-        bra.s   ls_print_entries
-
-ls_free_all           tst.l   d0
-        ble.s   ls_release
-        moveq   #0,d0              ; user quit
-ls_release            move.l  d0,-(a7)
-ls_free_one           move.l  ls_block_head(a3),d0
-        beq.s   ls_blocks_freed
-        movea.l d0,a0
-        move.l  (a0),ls_block_head(a3)
-        moveq   #ls_ql_mt_rechp,d0
-        move.l  a3,-(a7)
-        trap    #1
-        movea.l (a7)+,a3
-        bra.s   ls_free_one
-ls_blocks_freed       move.l  (a7)+,d0
-ls_return           rts
+ls_close_directory    movea.l a5,a0
+        bra     file_close
 
 ; Use equal-width columns in sorted order across rows.
 ls_print_columns      move.l  a6,d0
-        beq.s   ls_free_all
+        beq     ls_free_all
         moveq   #0,d4
 ls_column_measure     movea.l a3,a1
         bsr     ls_format_name
@@ -232,6 +232,8 @@ ls_open_channel       moveq   #-1,d1
 ; date from the directory record intact. A genuine I/O error still fails.
 ls_read_file_size     movea.l ls_dir_ptr(a3),a0
         move.w  (a0),d5
+        tst.b   ls_wild(a3)
+        bne.s   ls_build_probe_path
         cmpi.w  #5,d5
         bcs.s   ls_size_error
         move.w  d5,d2
@@ -332,7 +334,8 @@ ls_page_stop          rts
 ; An explicit qualified path ending in '_' names a directory. Otherwise
 ; open its parent and match the final component locally. A bare prefix
 ; uses DATA_USE, or the stock fallback when no default is configured.
-ls_select_path        move.l  ls_sv_datad(a5),d0
+ls_select_path        clr.b   ls_wild(a3)
+        move.l  ls_sv_datad(a5),d0
         lea     ls_stock_default(pc),a0
         beq.s   ls_got_default
         movea.l d0,a1
@@ -351,6 +354,12 @@ ls_got_default        move.l  a0,ls_search_ptr(a3)
         subq.w  #1,d2
 ls_search_copy        move.b  (a2)+,(a1)+
         dbra    d2,ls_search_copy
+        move.l  a0,-(a7)
+        movea.l a3,a0
+        bsr     has_wild
+        sne     ls_wild(a3)
+        movea.l (a7)+,a0
+        bne     ls_wild_path
         cmpi.w  #5,d1
         bcs.s   ls_bare_prefix
         cmpi.b  #'_',6(a3)          ; separator after the four-byte device
@@ -404,6 +413,34 @@ ls_path_ready         moveq   #0,d0
 ls_path_bad           moveq   #ql_err_bp,d0
         rts
 
+; Look up actual directory separators, leaving underscores in flat names.
+; CP scratch at engine+16 fits between paging state and the saved search
+; string. Its record buffer overlaps the path, restored below.
+ls_wild_path
+        move.w  d2,d5               ; characters after first wildcard
+        bsr     path_device
+        bne     ls_bare_prefix
+        ; Only separators before the first wildcard can denote parents.
+        ; Leave one pattern byte so a preceding '_' isn't a trailing '_'.
+        lea     16-viewer_base(a3),a1
+        movea.l a3,a0
+        bsr     copy_path
+        lea     16-viewer_base(a3),a3
+        move.w  (a3),-(a7)
+        sub.w   d5,(a3)
+        bsr     cp_basename
+        move.w  (a7)+,(a3)
+        movea.l a3,a0
+        lea     viewer_base-16(a3),a3
+        movea.l a3,a1
+        bsr     copy_path
+        move.w  (a3),d1
+        sub.w   d4,d1
+        move.w  d4,(a3)
+        lea     2(a3,d4.w),a1
+        movea.l a3,a0
+        bra     ls_keep_prefix
+
 ; Some drivers return full names for subdirectory records. Strip the
 ; requested directory prefix for matching only, and preserve printed names.
 ls_match_prefix       move.w  ls_prefix_len(a3),d2
@@ -421,6 +458,8 @@ ls_match_prefix       move.w  ls_prefix_len(a3),d2
         bra.s   ls_mp_leaf
 ls_mp_strip           sub.w   ls_dir_len(a3),d3
 ls_mp_leaf            move.w  ls_prefix_len(a3),d2
+        tst.b   ls_wild(a3)
+        bne.s   ls_match_wild
         cmp.w   d3,d2
         bhi.s   ls_mp_nomatch
         lea     ls_prefix_buf(a3),a0
@@ -441,6 +480,63 @@ ls_mp_loop            move.b  (a0)+,d0
         bne.s   ls_mp_return
         dbra    d2,ls_mp_loop
 ls_mp_return          rts
+
+; Backtrack to the most recent star, consuming one more filename byte.
+; D4/D5 save remaining pattern and name lengths at that star.
+ls_match_wild
+        cmpi.b  #-1,ls_hdr_type(a6)
+        beq.s   ls_mp_nomatch
+        lea     ls_prefix_buf(a3),a0
+        movea.l a2,a1
+        move.w  d3,d6
+        moveq   #-1,d4
+wild_step
+        tst.w   d2
+        beq.s   wild_end
+        subq.w  #1,d2
+        move.b  (a0)+,d0
+        cmpi.b  #'*',d0
+        beq.s   wild_star
+        tst.w   d3
+        beq.s   ls_mp_nomatch
+        subq.w  #1,d3
+        move.b  (a2)+,d1
+        cmpi.b  #'?',d0
+        beq.s   wild_step
+        bsr     ls_fold_letter
+        exg     d0,d1
+        bsr     ls_fold_letter
+        cmp.b   d0,d1
+        beq.s   wild_step
+wild_retry
+        tst.w   d4
+        bmi.s   ls_mp_nomatch
+        subq.w  #1,d5
+        bmi.s   ls_mp_nomatch
+        move.w  d4,d2
+        move.w  d5,d3
+        lea     ls_prefix_buf(a3),a0
+        adda.w  ls_prefix_len(a3),a0
+        suba.w  d2,a0
+        movea.l a1,a2
+        adda.w  d6,a2
+        suba.w  d3,a2
+        bra.s   wild_step
+wild_star
+        move.w  d2,d4
+        move.w  d3,d5
+        bra.s   wild_step
+wild_end
+        tst.w   d3
+        bne.s   wild_retry
+        ; Store exactly the leaf that CP/RM will append to the parent.
+        lea     ls_hdr_name(a6),a2
+        move.w  d6,d0
+        subq.w  #1,d0
+wild_leaf move.b (a1)+,(a2)+
+        dbra    d0,wild_leaf
+        moveq   #0,d0
+        rts
 
 ; Parse a listing option and resume the shared argument parser.
 ls_arg_option         move.b  (a1)+,d0

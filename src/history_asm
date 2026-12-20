@@ -1,7 +1,7 @@
 ; Copyright (c) 2026 Steve Jennen
 ; SPDX-License-Identifier: BSD-2-Clause
 ; History for the verified JS, JSU and Minerva 1.98a1 ROMs.
-h_depth     equ 10
+h_depth     equ 20
 h_js_editor equ $e80
 h_min_editor equ $669a
 h_min_io    equ $66a2

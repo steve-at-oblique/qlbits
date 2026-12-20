@@ -15,7 +15,11 @@ rm_run     movea.l a0,a3
         moveq   #0,d0
         trap    #1
         movea.l a0,a5
+        movea.l a3,a0
+        bsr     has_wild
+        bne     wild_remove
         bsr     cat_resolve_path
+rm_one
         movea.l a3,a0
         moveq   #1,d3              ; some drivers suppress missing-file errors on delete
         bsr     file_open
@@ -66,4 +70,142 @@ file_status
 
 rm_not_found dc.b ': not found',10
 rm_not_found_end
+        even
+
+; Z for a literal QDOS string at A0. D1 is the length, D2 the number
+; of characters following the first wildcard on a hit.
+has_wild  move.w (a0)+,d1
+        move.w  d1,d2
+        bra.s   wild_test
+wild_char move.b (a0)+,d0
+        cmpi.b  #'*',d0
+        beq.s   wild_found
+        cmpi.b  #'?',d0
+        beq.s   wild_found
+wild_test dbra d2,wild_char
+        moveq   #0,d0
+        rts
+wild_found moveq #1,d0
+        rts
+
+copy_path move.w (a0),d0
+        move.w  (a0)+,(a1)+
+        subq.w  #1,d0
+copy_byte move.b (a0)+,(a1)+
+        dbra    d0,copy_byte
+        rts
+
+; Reuse parsed command text for the fixed destination and source parent.
+wild_dst    equ cmd_text-engine_area
+wild_parent equ wild_dst+66
+wild_copy lea cp_dst(a3),a0
+        move.w  (a0),d0
+        cmpi.b  #'_',1(a0,d0.w)
+        bne     bad_param
+        lea     wild_dst(a3),a1
+        bsr.s   copy_path
+        bra.s   wild_scan
+wild_remove
+        movea.l a6,a4
+        moveq   #-1,d7
+wild_scan
+        ; D7 is -1 for RM, 0 for CP or 1 for forced CP.
+        move.l  d7,-(a7)
+        movea.l a3,a0
+        lea     viewer_base(a3),a3
+        movea.l a3,a1
+        bsr.s   copy_path
+        clr.w   ls_sort_field(a3)
+        clr.w   ls_dir_len(a3)
+        bsr     ls_scan
+        move.l  (a7)+,d7
+        tst.l   d0
+        bne     ls_release
+        move.l  ls_entry_head(a3),d0
+        beq     ls_release
+        movea.l d0,a6
+        tst.b   d7
+        bpl.s   wild_ready
+        move.l  a4,-(a7)           ; prompt replaces interpreter base with #0
+        bsr     wild_confirm
+        movea.l (a7)+,a4
+        tst.l   d0
+        bne     ls_release
+        tst.b   d1
+        beq     ls_release
+
+; The single-file engines overwrite the scan workspace. Keep its heap
+; chain on the stack until every entry has been processed.
+wild_ready
+        move.l  ls_block_head(a3),-(a7)
+        movea.l ls_dir_ptr(a3),a0
+        lea     -viewer_base(a3),a3
+        lea     wild_parent(a3),a1
+        bsr     copy_path
+wild_next
+        lea     wild_parent(a3),a0
+        movea.l a3,a1
+        bsr     copy_path
+        movea.l a3,a1
+        bsr.s   wild_name
+        bsr     append_leaf
+        bne.s   wild_done
+        movem.l d7/a4/a6,-(a7)
+        tst.b   d7
+        bmi.s   wild_delete
+        lea     wild_dst(a3),a0
+        lea     cp_dst(a3),a1
+        bsr     copy_path
+        bsr.s   wild_name
+        bsr     cp_add_leaf
+        bra.s   wild_status
+wild_delete
+        movea.l a4,a6
+        bsr     rm_one
+wild_status
+        movem.l (a7)+,d7/a4/a6
+        tst.l   d0
+        bne.s   wild_done
+        movea.l (a6),a6
+        move.l  a6,d0
+        bne.s   wild_next
+wild_done
+        lea     viewer_base(a3),a3
+        move.l  (a7)+,ls_block_head(a3)
+        bra     ls_release
+wild_name
+        lea     ls_ent_name(a6),a0
+        moveq   #0,d1
+        move.b  ls_ent_nlen(a6),d1
+        rts
+
+wild_confirm
+        movea.l a4,a0
+        moveq   #0,d1
+        bsr     basic_channel
+        bne.s   wild_return
+        movea.l a6,a0
+        moveq   #0,d0
+wild_count
+        addq.l  #1,d0
+        movea.l (a0),a0
+        move.l  a0,d1
+        bne.s   wild_count
+        lea     ls_probe_path(a3),a1
+        bsr     format_count
+        lea     wild_question(pc),a0
+        moveq   #wild_end_q-wild_question-1,d0
+wild_text move.b (a0)+,(a1)+
+        dbra    d0,wild_text
+        move.l  a1,d2
+        lea     ls_probe_path(a3),a1
+wild_spaces cmpi.b #' ',(a1)+
+        beq.s   wild_spaces
+        subq.l  #1,a1
+        sub.l   a1,d2
+        bsr     write_output
+        beq     cp_get_key
+wild_return rts
+wild_question dc.b 'matched. Delete (Y/N)? '
+wild_end_q
         even

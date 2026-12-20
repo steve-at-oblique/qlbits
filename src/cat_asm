@@ -143,6 +143,12 @@ cat_num_check          tst.b   cat_at_bol(a3)
         movem.l d0/d4-d5/a0,-(a7)
         move.l  cat_line_num(a3),d0
         addq.l  #1,cat_line_num(a3)
+        bsr.s   format_count
+        addq.w  #6,cat_col_cnt(a3)
+        moveq   #0,d0
+        movem.l (a7)+,d0/d4-d5/a0
+        rts
+format_count
         lea     cat_num_powers(pc),a2
         moveq   #0,d5              ; leading-zero suppression flag
         moveq   #3,d4              ; 4 power-of-10 digits (10000..10)
@@ -156,9 +162,6 @@ cat_mn_asc             addi.b  #48,d1
         addi.b  #48,d0             ; units digit (always printed)
         move.b  d0,(a1)+
         move.b  #' ',(a1)+
-        addq.w  #6,cat_col_cnt(a3)     ; 6-char line number prefix occupies 6 columns
-        moveq   #0,d0
-        movem.l (a7)+,d0/d4-d5/a0
         rts
 cat_mn_ok              cmp.b   d0,d0
 cat_mn_return          rts
@@ -227,9 +230,13 @@ cat_bad_param          moveq   #ql_err_bp,d0
 
 ; Apply DATA_USE to relative paths. QDOS device prefixes have the
 ; form xxxN_ (or nN_ for the network device), where N is a digit.
-cat_resolve_path       move.w  (a3),d1
+cat_resolve_path       bsr.s   path_device
+        beq     cat_rp_done
+        bra.s   cat_rp_default
+; Z if the path already starts with a device. Preserve A0 and D1 (length).
+path_device            move.w  (a3),d1
         cmpi.w  #3,d1
-        bcs.s   cat_rp_default
+        bcs.s   path_bare
         move.b  2(a3),d0
         ori.b   #$20,d0
         cmpi.b  #'n',d0
@@ -239,21 +246,25 @@ cat_resolve_path       move.w  (a3),d1
         move.b  3(a3),d0
         bra.s   cat_rp_digit
 cat_rp_device          cmpi.w  #5,d1
-        bcs.s   cat_rp_default
+        bcs.s   path_bare
         cmpi.b  #'_',6(a3)
-        bne.s   cat_rp_default
-        lea     2(a3),a0
+        bne.s   path_bare
+        lea     2(a3),a1
         moveq   #2,d2
-cat_rp_letter          move.b  (a0)+,d0
+cat_rp_letter          move.b  (a1)+,d0
         ori.b   #$20,d0
         subi.b  #'a',d0
         cmpi.b  #25,d0
-        bhi.s   cat_rp_default
+        bhi.s   path_bare
         dbra    d2,cat_rp_letter
-        move.b  (a0),d0
+        move.b  (a1),d0
 cat_rp_digit           subi.b  #'0',d0
         cmpi.b  #9,d0
-        bls.s   cat_rp_done
+        bhi.s   path_bare
+        moveq   #0,d0
+        rts
+path_bare moveq #1,d0
+        rts
 
 cat_rp_default
         move.l  cat_sv_datad(a5),d0
